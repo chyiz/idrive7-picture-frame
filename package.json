@@ -1,0 +1,12 @@
+{
+  "name": "idrive7-picture-frame",
+  "version": "0.1.0",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "gen:icons": "node scripts/gen_icon.js",
+    "build": "python3 scripts/build_app.py --omit-sdk picture_frame",
+    "build:stub": "python3 scripts/build_app.py --stub-sdk picture_frame",
+    "test": "node test/run_tests.js"
+  }
+}

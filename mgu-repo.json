@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "components": [
+    {
+      "id": "picture_frame",
+      "kind": "app",
+      "path": "apps/picture_frame",
+      "manifest": "app.json",
+      "icon": "icon.png",
+      "mguHmi": ["ID7"],
+      "uninstallable": true,
+      "build": {
+        "python": "scripts/build_app.py",
+        "args": ["--omit-sdk", "{id}"],
+        "output": "dist/{id}@{version}.tgz",
+        "shared": [
+          "vendor/mgu-kit",
+          "LICENSE"
+        ]
+      }
+    }
+  ]
+}
