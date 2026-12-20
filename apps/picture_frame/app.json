@@ -2,7 +2,7 @@
   "id": "picture_frame",
   "title": "Picture Frame",
   "description": "Full-screen digital picture frame for BMW iDrive 7 with USB and optional LocalSend import, custom crop and positioning, multi-touch and controller framing, and customizable slideshow order.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "startType": "manually",
   "license": "GPL-3.0-only",
   "vendor": "chyiz",
@@ -37,18 +37,9 @@
   },
   "screens": [
     {
-      "name": "FRAME",
-      "kind": "canvas",
-      "title": "Picture Frame",
-      "items": [
-        ["graphic", "FRAME_GFX"]
-      ]
-    },
-    {
       "name": "WELCOME",
       "kind": "menu",
       "title": "Picture Frame",
-      "parent": false,
       "items": [
         ["header", "WLC_HDR", "Welcome to Picture Frame"],
         ["text3", "WLC_INTRO", "Set up a favorite photo or photo album to display full-screen on your iDrive display."],
@@ -61,10 +52,19 @@
       ]
     },
     {
+      "name": "FRAME",
+      "kind": "canvas",
+      "title": "Picture Frame",
+      "parent": false,
+      "items": [
+        ["graphic", "FRAME_GFX"]
+      ]
+    },
+    {
       "name": "SETTINGS",
       "kind": "menu",
       "title": "Picture Frame Settings",
-      "parentState": "FRAME",
+      "parentState": "WELCOME",
       "items": [
         ["header", "SET_HDR", "Picture Frame"],
         ["tworow", "BTN_SET_RESUME", "View Picture Frame", "Return to full-screen photos"],
@@ -87,7 +87,7 @@
       "name": "MY_PHOTOS",
       "kind": "listWithPreview",
       "title": "My Photos",
-      "parentState": "SETTINGS",
+      "parentState": "WELCOME",
       "previewName": "LIB_PREVIEW",
       "items": [
         ["header", "LIB_HDR", "My Photos"],
@@ -155,7 +155,7 @@
       "name": "USB_BROWSER",
       "kind": "listWithPreview",
       "title": "Copy from USB Drive",
-      "parentState": "SETTINGS",
+      "parentState": "WELCOME",
       "previewName": "USB_PREVIEW",
       "items": [
         ["header", "USB_HDR", "USB Drive"],
@@ -181,7 +181,7 @@
       "name": "LOCALSEND_RECEIVE",
       "kind": "menu",
       "title": "Receive via LocalSend",
-      "parentState": "SETTINGS",
+      "parentState": "WELCOME",
       "items": [
         ["header", "LS_HDR", "Receive Photos"],
         ["text3", "LS_STATUS", "Checking LocalSend service..."],
@@ -197,7 +197,7 @@
       "name": "EDITOR",
       "kind": "canvas",
       "title": "Adjust View",
-      "parentState": "PHOTO_DETAIL",
+      "parent": false,
       "items": [
         ["graphic", "EDITOR_GFX"]
       ]

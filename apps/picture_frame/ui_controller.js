@@ -30,10 +30,14 @@ var PREVIEW_W = 520;
 var PREVIEW_H = 195;
 
 var APP_SCREENS = [
-    'FRAME', 'WELCOME', 'SETTINGS', 'MY_PHOTOS', 'PHOTO_DETAIL', 'REORDER_PHOTOS',
+    'WELCOME', 'FRAME', 'SETTINGS', 'MY_PHOTOS', 'PHOTO_DETAIL', 'REORDER_PHOTOS',
     'USB_BROWSER', 'LOCALSEND_RECEIVE', 'EDITOR', 'EDITOR_FALLBACK', 'ABOUT',
     'FRAME_MENU', 'INCOMING_POPUP', 'INTERVAL_POPUP', 'ORDER_POPUP', 'CONFIRM_POPUP', 'NOTICE_POPUP'
 ];
+var POPUP_SCREENS = [
+    'FRAME_MENU', 'INCOMING_POPUP', 'INTERVAL_POPUP', 'ORDER_POPUP', 'CONFIRM_POPUP', 'NOTICE_POPUP'
+];
+var LS_PROBE_THROTTLE_MS = 2000;
 
 function formatBytes(n) {
     var num = Number(n) || 0;
@@ -126,6 +130,13 @@ function PictureFrameController(opts) {
     this._fallbackCcuPos = null;
     this._screenStack = [];
     this._exiting = false;
+    this._stateIdToName = Object.create(null);
+    this._hasRhmiStack = false;
+    this._rhmiTopState = null;
+    this._rhmiHasNonRootOverlay = false;
+    this._fgSyncQueued = false;
+    this._lastLsProbeAt = 0;
+    this._lsProbeInflight = null;
 }
 
 PictureFrameController.prototype.getCycleSec = function () {
@@ -332,9 +343,9 @@ PictureFrameController.prototype.init = function () {
     // GPU FrameRenderer events
     if (this.renderer) {
         this.renderer.on('ready', function (ok) {
-            if (ok && self._frameActive && self.ui.isVisible('FRAME')) {
+            if (ok && self._frameActive && self._isFrameForeground()) {
                 self._presentCurrentFrame(false);
-            } else if (ok && self.ui.isVisible('EDITOR') && self.renderer.editorPhoto) {
+            } else if (ok && self._isEditorForeground() && self.renderer.editorPhoto) {
                 self._reloadGpuCurrent();
             }
         });
@@ -343,6 +354,20 @@ PictureFrameController.prototype.init = function () {
         this.renderer.on('editorCancel', function () { self.onGpuEditorCancel(); });
         this.renderer.on('closedByHmi', function () { self.onRendererClosedByHmi(); });
         this.renderer.on('needReload', function () { self._reloadGpuCurrent(); });
+    }
+
+    // Build container-ID -> screen-name map for real BMW RHMI applicationStackChanged tracking
+    for (var si = 0; si < APP_SCREENS.length; si++) {
+        var sName = APP_SCREENS[si];
+        var sComp = ui.comp(sName);
+        if (sComp && typeof sComp.getId === 'function') {
+            this._stateIdToName[Number(sComp.getId())] = sName;
+        }
+    }
+    if (ui.rhmi && typeof ui.rhmi.on === 'function') {
+        ui.rhmi.on('applicationStackChanged', function (stack) {
+            self._onApplicationStackChanged(stack);
+        });
     }
 
     // Screen visibility & focus lifecycle
@@ -361,7 +386,7 @@ PictureFrameController.prototype.init = function () {
     // Sync initial entry state (FRAME if already configured, WELCOME on first launch)
     var entryPromise = this.syncEntryState();
     // Probe optional LocalSend availability in background
-    this.refreshLocalSendProbe();
+    this.refreshLocalSendProbe(true);
     return entryPromise;
 };
 
@@ -373,6 +398,110 @@ PictureFrameController.prototype.syncEntryState = function () {
     return Promise.resolve();
 };
 
+PictureFrameController.prototype._onApplicationStackChanged = function (stack) {
+    this._hasRhmiStack = true;
+    var rootArr = null;
+    var hasNonRoot = false;
+    if (stack && typeof stack === 'object') {
+        var keys = Object.keys(stack);
+        for (var i = 0; i < keys.length; i++) {
+            var k = keys[i];
+            var arr = stack[k];
+            if (k === 'ROOT_APP') {
+                if (Array.isArray(arr)) rootArr = arr;
+            } else if (Array.isArray(arr) && arr.length > 0) {
+                hasNonRoot = true;
+            }
+        }
+    }
+    this._rhmiHasNonRootOverlay = hasNonRoot;
+    if (rootArr && rootArr.length > 0) {
+        var topId = Number(rootArr[rootArr.length - 1]);
+        this._rhmiTopState = this._stateIdToName[topId] || null;
+        // Keep _screenStack aligned with real RHMI ROOT_APP stack
+        var nextStack = [];
+        for (var r = 0; r < rootArr.length; r++) {
+            var nm = this._stateIdToName[Number(rootArr[r])];
+            if (nm && nextStack.indexOf(nm) < 0) nextStack.push(nm);
+        }
+        if (nextStack.length > 0) this._screenStack = nextStack;
+    } else {
+        this._rhmiTopState = null;
+    }
+    this._scheduleForegroundSync();
+};
+
+PictureFrameController.prototype._getTopScreen = function () {
+    for (var p = 0; p < POPUP_SCREENS.length; p++) {
+        if (this.ui.isVisible(POPUP_SCREENS[p])) {
+            return POPUP_SCREENS[p];
+        }
+    }
+    if (this._hasRhmiStack) {
+        if (this._rhmiHasNonRootOverlay) return null;
+        return this._rhmiTopState;
+    }
+    for (var i = this._screenStack.length - 1; i >= 0; i--) {
+        if (this.ui.isVisible(this._screenStack[i])) {
+            return this._screenStack[i];
+        }
+    }
+    return null;
+};
+
+PictureFrameController.prototype._isFrameForeground = function () {
+    if (this._exiting) return false;
+    if (!this.ui.isVisible('FRAME')) return false;
+    if (typeof this.ui.hasFocus === 'function' && !this.ui.hasFocus('FRAME')) return false;
+    return this._getTopScreen() === 'FRAME';
+};
+
+PictureFrameController.prototype._isEditorForeground = function () {
+    if (this._exiting) return false;
+    if (!this.ui.isVisible('EDITOR')) return false;
+    if (typeof this.ui.hasFocus === 'function' && !this.ui.hasFocus('EDITOR')) return false;
+    return this._getTopScreen() === 'EDITOR';
+};
+
+PictureFrameController.prototype._scheduleForegroundSync = function () {
+    if (this._fgSyncQueued) return;
+    this._fgSyncQueued = true;
+    var self = this;
+    Promise.resolve().then(function () {
+        self._syncForeground();
+    });
+};
+
+PictureFrameController.prototype._syncForeground = function () {
+    this._fgSyncQueued = false;
+    if (this._exiting) return;
+
+    var frameTop = this._isFrameForeground();
+    if (frameTop) {
+        if (!this._frameActive) {
+            this._enterFrameScreen();
+        } else if (this.renderer && this.renderer.isAvailable() && !this.renderer.shown && !this._frameShowTimer) {
+            this._presentCurrentFrame(false);
+        }
+    } else if (this._frameActive) {
+        // Preserve current slide if FRAME is still on the stack underneath (e.g. popup/voice/Settings)
+        var stillOnStack = this.ui.isVisible('FRAME');
+        this._leaveFrameScreen();
+        if (stillOnStack) this._framePreserveSequence = true;
+    }
+
+    var editorTop = this._isEditorForeground();
+    if (!editorTop && this.renderer && this.renderer.mode === 'editor') {
+        this.renderer.hide();
+    } else if (editorTop && this.renderer && this.renderer.isAvailable() && this.renderer.editorPhoto && !this.renderer.shown) {
+        var photo = this.album.getPhoto(this.renderer.editorPhoto.id);
+        var img = photo ? this.album.decodePhoto(photo.id) : null;
+        if (photo && img) {
+            this.renderer.showEditor(photo, img);
+        }
+    }
+};
+
 PictureFrameController.prototype._onScreenVisible = function (name, visible) {
     if (visible) {
         if (this._exiting) return;
@@ -380,76 +509,45 @@ PictureFrameController.prototype._onScreenVisible = function (name, visible) {
         if (si >= 0) this._screenStack.splice(si, 1);
         this._screenStack.push(name);
     }
-    if (name === 'FRAME') {
-        if (visible) {
-            this._enterFrameScreen();
-        } else {
-            this._leaveFrameScreen();
-        }
-        return;
-    }
-    if (name === 'EDITOR') {
-        if (!visible && this.renderer && this.renderer.mode === 'editor') {
-            this.renderer.hide();
-        }
-        return;
-    }
+
     if (name === 'WELCOME' && visible) {
         this.renderWelcome();
-        this.refreshLocalSendProbe();
-        return;
-    }
-    if (name === 'SETTINGS' && visible) {
-        if (this.renderer) this.renderer.hide();
+        this.refreshLocalSendProbe(false);
+    } else if (name === 'SETTINGS' && visible) {
         this.renderSettings();
-        this.refreshLocalSendProbe();
-        return;
-    }
-    if (name === 'MY_PHOTOS' && visible) {
+        this.refreshLocalSendProbe(false);
+    } else if (name === 'MY_PHOTOS' && visible) {
         this.renderMyPhotos();
-        return;
-    }
-    if (name === 'PHOTO_DETAIL' && visible) {
+    } else if (name === 'PHOTO_DETAIL' && visible) {
         this.renderPhotoDetail();
-        return;
-    }
-    if (name === 'REORDER_PHOTOS' && visible) {
+    } else if (name === 'REORDER_PHOTOS' && visible) {
         this.renderReorder();
-        return;
-    }
-    if (name === 'LOCALSEND_RECEIVE' && !visible && !this.lsPopupOpen) {
+    } else if (name === 'LOCALSEND_RECEIVE' && !visible && !this.lsPopupOpen) {
         // Stop idle receive cleanly when user navigates away from LocalSend screen
         if (this.lsReceiver) {
             this.lsReceiver.stopReceiving({ ifIdle: true });
         }
         this._stopLsTick();
     }
+
+    this._scheduleForegroundSync();
 };
 
 PictureFrameController.prototype._onScreenFocus = function (name, focused) {
-    if (name === 'FRAME') {
+    if (name === 'FRAME' || name === 'EDITOR') {
         if (!focused) {
-            // Popup, voice assistant, or system overlay took focus -> pause & hide GPU layer
-            this.slideshow.stopTimer();
-            this._cancelFrameShowTimer();
-            if (this.renderer && this.renderer.mode === 'viewer') {
+            // Hide immediately when losing focus to a system overlay/popup/voice assistant
+            if (name === 'FRAME') {
+                this.slideshow.stopTimer();
+                this._cancelFrameShowTimer();
+                if (this.renderer && this.renderer.mode === 'viewer') {
+                    this.renderer.hide();
+                }
+            } else if (name === 'EDITOR' && this.renderer && this.renderer.mode === 'editor') {
                 this.renderer.hide();
             }
-        } else if (this.ui.isVisible('FRAME')) {
-            this._presentCurrentFrame(false);
         }
-        return;
-    }
-    if (name === 'EDITOR') {
-        if (!focused && this.renderer && this.renderer.mode === 'editor') {
-            this.renderer.hide();
-        } else if (focused && this.ui.isVisible('EDITOR') && this.renderer && this.renderer.editorPhoto) {
-            var photo = this.album.getPhoto(this.renderer.editorPhoto.id);
-            var img = photo ? this.album.decodePhoto(photo.id) : null;
-            if (photo && img) {
-                this.renderer.showEditor(photo, img);
-            }
-        }
+        this._scheduleForegroundSync();
     }
 };
 
@@ -552,7 +650,7 @@ PictureFrameController.prototype._enterFrameScreen = function () {
     this._cancelFrameShowTimer();
     var showNow = function () {
         self._frameShowTimer = null;
-        if (!self._frameActive || !self.ui.isVisible('FRAME')) return;
+        if (!self._frameActive || !self._isFrameForeground()) return;
         self._presentCurrentFrame(false);
     };
 
@@ -575,7 +673,7 @@ PictureFrameController.prototype._leaveFrameScreen = function () {
 };
 
 PictureFrameController.prototype._presentCurrentFrame = function (useFade) {
-    if (!this._frameActive || !this.ui.isVisible('FRAME')) return;
+    if (!this._frameActive || !this._isFrameForeground()) return;
     var photo = this.slideshow.current();
     if (!photo) return;
     var img = this.album.decodePhoto(photo.id);
@@ -1216,7 +1314,10 @@ PictureFrameController.prototype.openCropEditor = function (photoId, origin) {
 
 PictureFrameController.prototype.onGpuEditorSave = function (photoId, newView) {
     this.album.setPhotoView(photoId, newView);
-    if (this.renderer) this.renderer.hide();
+    if (this.renderer) {
+        this.renderer.editorPhoto = null;
+        this.renderer.hide();
+    }
     var self = this;
     return this.ui.close('EDITOR').then(function () {
         return self._finishEditorReturn();
@@ -1224,7 +1325,10 @@ PictureFrameController.prototype.onGpuEditorSave = function (photoId, newView) {
 };
 
 PictureFrameController.prototype.onGpuEditorCancel = function () {
-    if (this.renderer) this.renderer.hide();
+    if (this.renderer) {
+        this.renderer.editorPhoto = null;
+        this.renderer.hide();
+    }
     var self = this;
     return this.ui.close('EDITOR').then(function () {
         return self._finishEditorReturn();
@@ -1235,7 +1339,7 @@ PictureFrameController.prototype._finishEditorReturn = function () {
     if (this._editorOrigin === 'FRAME') {
         this._framePreserveSequence = true;
         if (this.ui.isVisible('FRAME')) {
-            this._presentCurrentFrame(false);
+            this._scheduleForegroundSync();
             return Promise.resolve();
         }
         return this.ui.open('FRAME');
@@ -1598,9 +1702,19 @@ PictureFrameController.prototype.onUsbImportAllInFolder = function () {
 
 /* ---------------- Optional LocalSend Photo Receiver ---------------- */
 
-PictureFrameController.prototype.refreshLocalSendProbe = function () {
+PictureFrameController.prototype.refreshLocalSendProbe = function (force) {
+    var now = Date.now();
+    if (!force && this.lsProbe && (now - this._lastLsProbeAt) < LS_PROBE_THROTTLE_MS) {
+        return Promise.resolve(this.lsProbe);
+    }
+    if (!force && this._lsProbeInflight) {
+        return this._lsProbeInflight;
+    }
     var self = this;
-    return Promise.resolve(this.probeLocalSendFn()).then(function (res) {
+    this._lastLsProbeAt = now;
+    var p = Promise.resolve(this.probeLocalSendFn()).then(function (res) {
+        self._lsProbeInflight = null;
+        self._lastLsProbeAt = Date.now();
         self.lsProbe = res;
         self.renderWelcome();
         self.renderSettings();
@@ -1608,14 +1722,17 @@ PictureFrameController.prototype.refreshLocalSendProbe = function () {
         if (self.ui.isVisible('LOCALSEND_RECEIVE')) self.renderLocalSend();
         return res;
     }).catch(function () {
+        self._lsProbeInflight = null;
         return self.lsProbe;
     });
+    this._lsProbeInflight = p;
+    return p;
 };
 
 PictureFrameController.prototype.openLocalSend = function () {
     var self = this;
     this.lsStatusNotice = '';
-    return this.refreshLocalSendProbe().then(function (res) {
+    return this.refreshLocalSendProbe(true).then(function (res) {
         if (!res || res.status !== 'ready') {
             var title = (res && res.title) || 'LocalSend Service Not Available';
             var msg = (res && res.message) ||
@@ -1633,7 +1750,7 @@ PictureFrameController.prototype.openLocalSend = function () {
 
 PictureFrameController.prototype.recheckLocalSend = function () {
     var self = this;
-    return this.refreshLocalSendProbe().then(function (res) {
+    return this.refreshLocalSendProbe(true).then(function (res) {
         if (res && res.status === 'ready') {
             return self._startLocalSendSession();
         }

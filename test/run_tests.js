@@ -968,7 +968,192 @@ test('full RHMI user journey: Welcome -> LocalSend notices -> USB & LocalSend im
     });
 });
 
-/* ---------------- 8. main.js Boot & Signal Wiring Test ---------------- */
+/* ---------------- 8. BMW iDrive 7 RHMI ParentState & Stack Regression Test ---------------- */
+
+test('ID7 ParentState graph and applicationStackChanged never bounce submenus back to WELCOME or hijack SETTINGS/EDITOR', function () {
+    var stageDir = path.join(REPO_ROOT, 'dist', 'picture_frame');
+    var uiDescPath = path.join(stageDir, 'source', 'rhmiData', 'uiDescriptions', 'ID7', 'uiDescription.json');
+    var uiDesc = JSON.parse(fs.readFileSync(uiDescPath, 'utf8'));
+    var containers = uiDesc.containers || {};
+    var byName = Object.create(null);
+    Object.keys(containers).forEach(function (cid) {
+        var c = containers[cid];
+        if (c && c.name) {
+            byName[c.name] = {
+                id: Number(cid),
+                parent: (c.properties && c.properties.ParentState) ? Number(c.properties.ParentState.value) : null
+            };
+        }
+    });
+
+    // 1. Verify ParentState graph invariants: WELCOME, FRAME, EDITOR are independent roots;
+    //    every menu item reachable from WELCOME is a direct 1-hop child of WELCOME;
+    //    and NO screen's ParentState chain ever passes through FRAME.
+    assert.strictEqual(byName.WELCOME.id, 1, 'WELCOME must be screens[0] (default entry root)');
+    assert.strictEqual(byName.WELCOME.parent, null, 'WELCOME must have no ParentState');
+    assert.strictEqual(byName.FRAME.parent, null, 'FRAME must have no ParentState');
+    assert.strictEqual(byName.EDITOR.parent, null, 'EDITOR must have no ParentState');
+    assert.strictEqual(byName.SETTINGS.parent, byName.WELCOME.id, 'SETTINGS must be direct child of WELCOME');
+    assert.strictEqual(byName.MY_PHOTOS.parent, byName.WELCOME.id, 'MY_PHOTOS must be direct child of WELCOME');
+    assert.strictEqual(byName.USB_BROWSER.parent, byName.WELCOME.id, 'USB_BROWSER must be direct child of WELCOME');
+    assert.strictEqual(byName.LOCALSEND_RECEIVE.parent, byName.WELCOME.id, 'LOCALSEND_RECEIVE must be direct child of WELCOME');
+    Object.keys(byName).forEach(function (name) {
+        var cur = byName[name].parent;
+        var hops = 0;
+        while (cur !== null && hops < 16) {
+            assert.notStrictEqual(cur, byName.FRAME.id, name + ' must not have FRAME in its ParentState chain');
+            var parentEntry = containers[String(cur)];
+            cur = (parentEntry && parentEntry.properties && parentEntry.properties.ParentState)
+                ? Number(parentEntry.properties.ParentState.value)
+                : null;
+            hops++;
+        }
+    });
+
+    // 2. Simulate real BMW ID7 applicationStackChanged behavior (marks ALL states in ROOT_APP visible & focused)
+    var dataDir = makeTempDir('pf-rhmi-stack-data-');
+    var usbDir = makeTempDir('pf-rhmi-stack-usb-');
+    var tmpStage = makeTempDir('pf-rhmi-stack-tmp-');
+    function cleanup() { rmrf(dataDir); rmrf(usbDir); rmrf(tmpStage); }
+
+    var hu = huMock.headUnit(stageDir, { dataDir: dataDir });
+    var visState = Object.create(null);
+    var focusState = Object.create(null);
+    var visCbs = [];
+    var focusCbs = [];
+    var openedLog = [];
+    var fakeUi = Object.assign({}, hu.ui, {
+        isVisible: function (n) { return !!visState[n]; },
+        hasFocus: function (n) { return focusState[n] !== false; },
+        onVisible: function (fn) { visCbs.push(fn); },
+        onFocus: function (fn) { focusCbs.push(fn); },
+        open: function (n) { openedLog.push(n); return Promise.resolve(); },
+        close: function () { return Promise.resolve(); }
+    });
+    function emitRealId7Stack(rootNames) {
+        var ids = rootNames.map(function (n) { return byName[n].id; });
+        hu.ui.rhmi.emit('applicationStackChanged', { ROOT_APP: ids });
+        // Replicate mgu-kit/runtime/mgu.js lines 643-648: marks EVERY open ID visible & focused!
+        Object.keys(byName).forEach(function (name) {
+            var isOpen = ids.indexOf(byName[name].id) >= 0;
+            if (!!visState[name] !== isOpen) {
+                visState[name] = isOpen;
+                if (isOpen) focusState[name] = true;
+                visCbs.forEach(function (fn) { fn(name, isOpen); });
+            }
+            if (isOpen && focusState[name] !== true) {
+                focusState[name] = true;
+                focusCbs.forEach(function (fn) { fn(name, true); });
+            }
+        });
+    }
+
+    var FakeRC = createFakeRenderClientClass();
+    var renderer = new rendererMod.FrameRenderer({ RenderClient: FakeRC });
+    renderer.connect();
+    var album = new albumMod.AlbumStore({ dataDir: dataDir });
+    var usb = new usbMod.UsbBrowser({ usbRoot: usbDir });
+    var receiverActive = false;
+    var ctrl = new uiMod.PictureFrameController({
+        ui: fakeUi,
+        settings: hu.ctx.settings,
+        album: album,
+        usb: usb,
+        renderer: renderer,
+        probeLocalSend: function () { return Promise.resolve({ status: 'ready', available: true, installedVersion: '0.2.4' }); },
+        createReceiver: function () {
+            var r = new EventEmitter();
+            r.active = false;
+            r.startReceiving = function () { receiverActive = true; r.active = true; return Promise.resolve(); };
+            r.stopReceiving = function () { receiverActive = false; r.active = false; return Promise.resolve(); };
+            r.close = function () { receiverActive = false; r.active = false; };
+            return r;
+        },
+        dataDir: dataDir,
+        tmpStageDir: tmpStage,
+        showDelayMs: 0
+    });
+
+    return Promise.resolve(ctrl.init()).then(function () {
+        // Empty album: user enters USB_BROWSER, LOCALSEND_RECEIVE, SETTINGS -> NEVER bounces back to WELCOME!
+        emitRealId7Stack(['WELCOME']);
+        return new Promise(function (res) { setTimeout(res, 10); });
+    }).then(function () {
+        openedLog.length = 0;
+        return ctrl.openUsbBrowser().then(function () {
+            emitRealId7Stack(['WELCOME', 'SETTINGS', 'USB_BROWSER']);
+            return new Promise(function (res) { setTimeout(res, 10); });
+        });
+    }).then(function () {
+        assert.strictEqual(openedLog.indexOf('WELCOME'), -1, 'opening USB_BROWSER must not bounce back to WELCOME');
+
+        openedLog.length = 0;
+        return ctrl.openLocalSend().then(function () {
+            emitRealId7Stack(['WELCOME', 'SETTINGS', 'LOCALSEND_RECEIVE']);
+            return new Promise(function (res) { setTimeout(res, 10); });
+        });
+    }).then(function () {
+        assert.strictEqual(openedLog.indexOf('WELCOME'), -1, 'opening LOCALSEND_RECEIVE must not bounce back to WELCOME');
+        assert.strictEqual(receiverActive, true, 'LocalSend receiving must stay active on LOCALSEND_RECEIVE');
+
+        // Even if stale FRAME sits underneath USB_BROWSER in ROOT_APP, must NOT redirect to WELCOME
+        openedLog.length = 0;
+        emitRealId7Stack(['FRAME', 'SETTINGS', 'USB_BROWSER']);
+        return new Promise(function (res) { setTimeout(res, 10); });
+    }).then(function () {
+        assert.strictEqual(openedLog.indexOf('WELCOME'), -1, 'non-top FRAME in stack must not redirect to WELCOME');
+
+        // Now add a photo -> open FRAME with WELCOME still kept underneath by HMI ([WELCOME, FRAME])
+        var pPath = path.join(usbDir, 'p1.png');
+        fs.writeFileSync(pPath, makeTestPng(320, 240, function () { return [180, 120, 60, 255]; }));
+        var added = album.importFromFile(pPath, { source: 'usb' });
+        album.setSetupComplete(true);
+
+        emitRealId7Stack(['WELCOME', 'FRAME']);
+        return new Promise(function (res) { setTimeout(res, 15); }).then(function () {
+            assert.strictEqual(renderer.mode, 'viewer', 'FRAME on top of WELCOME must present full-screen GPU photo');
+            assert.strictEqual(renderer.shown, true);
+
+            // Open SETTINGS while FRAME stays underneath -> focus pulse on FRAME must NOT re-show GPU!
+            focusState.FRAME = false;
+            emitRealId7Stack(['FRAME', 'WELCOME', 'SETTINGS']);
+            return new Promise(function (res) { setTimeout(res, 15); });
+        }).then(function () {
+            assert.strictEqual(renderer.shown, false, 'GPU viewer must stay hidden while SETTINGS is on top of FRAME');
+
+            // Return to FRAME, then open EDITOR over FRAME -> GPU enters editor mode and stays in editor mode
+            emitRealId7Stack(['WELCOME', 'FRAME']);
+            return new Promise(function (res) { setTimeout(res, 15); }).then(function () {
+                assert.strictEqual(renderer.mode, 'viewer');
+                assert.strictEqual(renderer.shown, true);
+                return ctrl.openCropEditor(added.id, 'FRAME');
+            }).then(function () {
+                emitRealId7Stack(['WELCOME', 'FRAME', 'EDITOR']);
+                return new Promise(function (res) { setTimeout(res, 15); });
+            }).then(function () {
+                assert.strictEqual(renderer.mode, 'editor', 'EDITOR over FRAME must stay in editor mode');
+                assert.strictEqual(renderer.shown, true);
+                // Close EDITOR -> returns cleanly to FRAME viewer mode
+                return ctrl.onGpuEditorCancel().then(function () {
+                    emitRealId7Stack(['WELCOME', 'FRAME']);
+                    return new Promise(function (res) { setTimeout(res, 15); });
+                });
+            }).then(function () {
+                assert.strictEqual(renderer.mode, 'viewer', 'closing EDITOR must resume FRAME viewer mode');
+                assert.strictEqual(renderer.shown, true);
+                ctrl.shutdown();
+            });
+        });
+    }).then(function () {
+        cleanup();
+    }, function (err) {
+        try { ctrl.shutdown(); } catch (e) {}
+        cleanup();
+        throw err;
+    });
+});
+
+/* ---------------- 9. main.js Boot & Signal Wiring Test ---------------- */
 
 test('staged app.js boots cleanly via hu_mock, watches FrontCCU & VehicleCondition, and stops cleanly', function () {
     var stageDir = path.join(REPO_ROOT, 'dist', 'picture_frame');
