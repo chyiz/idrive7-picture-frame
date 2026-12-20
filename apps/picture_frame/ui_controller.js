@@ -125,6 +125,11 @@ function PictureFrameController(opts) {
     this._framePreserveSequence = false;
     this._frameStartPhotoId = null;
     this._editorOrigin = 'PHOTO_DETAIL'; // 'PHOTO_DETAIL' | 'FRAME'
+    this._editorSession = null;          // { photoId, origin, draftView }
+    this._editorActive = false;
+    this._editorOpening = false;
+    this._editorShowTimer = null;
+    this._editorOpenSeq = 0;
     this._editorFallbackPhotoId = null;
     this._editorFallbackView = null;
     this._editorFallbackImg = null;
@@ -350,14 +355,15 @@ PictureFrameController.prototype.init = function () {
         this.renderer.on('ready', function (ok) {
             if (ok && self._frameActive && self._isFrameForeground()) {
                 self._presentCurrentFrame(false);
-            } else if (ok && self._isEditorForeground() && self.renderer.editorPhoto) {
-                self._reloadGpuCurrent();
+            } else if (ok && self._editorActive && self._isEditorForeground() && self._editorSession) {
+                self._presentEditor();
             }
         });
         this.renderer.on('action', function (act) { self.onRendererAction(act); });
         this.renderer.on('editorSave', function (photoId, newView) { self.onGpuEditorSave(photoId, newView); });
         this.renderer.on('editorCancel', function () { self.onGpuEditorCancel(); });
-        this.renderer.on('closedByHmi', function () { self.onRendererClosedByHmi(); });
+        this.renderer.on('closedByHmi', function (prevMode) { self.onRendererClosedByHmi(prevMode); });
+        this.renderer.on('disconnected', function () { self.onRendererDisconnected(); });
         this.renderer.on('needReload', function () { self._reloadGpuCurrent(); });
     }
 
@@ -496,13 +502,29 @@ PictureFrameController.prototype._syncForeground = function () {
     }
 
     var editorTop = this._isEditorForeground();
-    if (!editorTop && this.renderer && this.renderer.mode === 'editor') {
-        this.renderer.hide();
-    } else if (editorTop && this.renderer && this.renderer.isAvailable() && this.renderer.editorPhoto && !this.renderer.shown) {
-        var photo = this.album.getPhoto(this.renderer.editorPhoto.id);
-        var img = photo ? this.album.decodePhoto(photo.id) : null;
-        if (photo && img) {
-            this.renderer.showEditor(photo, img);
+    if (editorTop && this._editorSession) {
+        if (!this._editorActive) {
+            this._enterEditorScreen();
+        } else if (this.renderer && this.renderer.isAvailable() && !this.renderer.shown && !this._editorShowTimer) {
+            this._presentEditor();
+        }
+    } else if (this._editorActive) {
+        if (this.renderer && this.renderer.editorView && this._editorSession) {
+            this._editorSession.draftView = this.renderer.getEditorView();
+        }
+        var editorStillOnStack = this.ui.isVisible('EDITOR');
+        this._leaveEditorScreen();
+        if (!editorStillOnStack) {
+            this._editorSession = null;
+            if (this.renderer) this.renderer.editorPhoto = null;
+        }
+    } else if (!editorTop) {
+        if (!this.ui.isVisible('EDITOR') && this._editorSession && !this._editorOpening) {
+            this._editorSession = null;
+            if (this.renderer) this.renderer.editorPhoto = null;
+        }
+        if (this.renderer && this.renderer.mode === 'editor') {
+            this.renderer.hide();
         }
     }
 };
@@ -527,6 +549,8 @@ PictureFrameController.prototype._onScreenVisible = function (name, visible) {
         this.renderPhotoDetail();
     } else if (name === 'REORDER_PHOTOS' && visible) {
         this.renderReorder();
+    } else if (name === 'EDITOR' && visible) {
+        this._editorOpening = false;
     } else if (name === 'LOCALSEND_RECEIVE' && !visible && !this.lsPopupOpen) {
         // Stop idle receive cleanly when user navigates away from LocalSend screen
         if (this.lsReceiver) {
@@ -548,8 +572,14 @@ PictureFrameController.prototype._onScreenFocus = function (name, focused) {
                 if (this.renderer && this.renderer.mode === 'viewer') {
                     this.renderer.hide();
                 }
-            } else if (name === 'EDITOR' && this.renderer && this.renderer.mode === 'editor') {
-                this.renderer.hide();
+            } else if (name === 'EDITOR') {
+                if (this.renderer && this.renderer.editorView && this._editorSession) {
+                    this._editorSession.draftView = this.renderer.getEditorView();
+                }
+                this._cancelEditorShowTimer();
+                if (this.renderer && this.renderer.mode === 'editor') {
+                    this.renderer.hide();
+                }
             }
         }
         this._scheduleForegroundSync();
@@ -744,11 +774,9 @@ PictureFrameController.prototype.stepSlideshow = function (dir) {
 
 PictureFrameController.prototype._reloadGpuCurrent = function () {
     if (!this.renderer || !this.renderer.isAvailable()) return;
-    if (this.ui.isVisible('EDITOR') && this.renderer.editorPhoto) {
-        var ep = this.album.getPhoto(this.renderer.editorPhoto.id);
-        var ei = ep ? this.album.decodePhoto(ep.id) : null;
-        if (ep && ei) this.renderer.showEditor(ep, ei);
-    } else if (this.ui.isVisible('FRAME') && this._frameActive) {
+    if (this._isEditorForeground() && this._editorSession) {
+        this._presentEditor();
+    } else if (this._isFrameForeground() && this._frameActive) {
         this._presentCurrentFrame(false);
     }
 };
@@ -788,8 +816,41 @@ PictureFrameController.prototype.onRendererAction = function (actionId) {
     }
 };
 
-PictureFrameController.prototype.onRendererClosedByHmi = function () {
+PictureFrameController.prototype.onRendererClosedByHmi = function (prevMode) {
     this.slideshow.stopTimer();
+    this._cancelFrameShowTimer();
+    this._cancelEditorShowTimer();
+    if (prevMode === 'editor' && this._editorSession) {
+        if (this.renderer && this.renderer.editorView) {
+            this._editorSession.draftView = this.renderer.getEditorView();
+        }
+        this._editorActive = false;
+        if (this._isEditorForeground()) {
+            // Avoid leaving the user on an empty RHMI canvas if the overlay was closed
+            this.onGpuEditorCancel();
+        }
+    }
+};
+
+PictureFrameController.prototype.onRendererDisconnected = function () {
+    this.slideshow.stopTimer();
+    this._cancelFrameShowTimer();
+    this._cancelEditorShowTimer();
+    if (this._editorActive && this._editorSession && this._isEditorForeground()) {
+        var sess = this._editorSession;
+        var draft = (this.renderer && this.renderer.editorView) ? this.renderer.getEditorView() : sess.draftView;
+        var photo = this.album.getPhoto(sess.photoId);
+        var img = photo ? this.album.decodePhoto(photo.id) : null;
+        this._editorActive = false;
+        this._editorOpening = false;
+        this._editorSession = null;
+        if (this.renderer) this.renderer.editorPhoto = null;
+        if (photo && img) {
+            this._fallbackFromGpuEditor(photo, img, draft);
+        } else {
+            this.ui.close('EDITOR');
+        }
+    }
 };
 
 /**
@@ -843,6 +904,9 @@ PictureFrameController.prototype.openFallbackFrameMenu = function () {
 
 PictureFrameController.prototype.exitApp = function () {
     this._exiting = true;
+    this._editorOpening = false;
+    this._editorSession = null;
+    this._leaveEditorScreen();
     this._leaveFrameScreen();
     if (this.renderer) this.renderer.hide();
     if (this.lsReceiver) {
@@ -1289,36 +1353,148 @@ PictureFrameController.prototype.onReorderStep = function (delta) {
 
 /* ---------------- Crop & Position Editor (GPU + Software Fallback) ---------------- */
 
+PictureFrameController.prototype._cancelEditorShowTimer = function () {
+    if (this._editorShowTimer) {
+        clearTimeout(this._editorShowTimer);
+        this._editorShowTimer = null;
+    }
+};
+
+PictureFrameController.prototype._enterEditorScreen = function () {
+    if (!this._editorSession) return;
+    this._editorOpening = false;
+    this._editorActive = true;
+    this._cancelEditorShowTimer();
+    var self = this;
+    var showNow = function () {
+        self._editorShowTimer = null;
+        if (!self._editorActive || !self._isEditorForeground() || !self._editorSession) return;
+        self._presentEditor();
+    };
+    if (this.showDelayMs > 0 && this.renderer) {
+        this._editorShowTimer = setTimeout(showNow, this.showDelayMs);
+        if (this._editorShowTimer.unref) this._editorShowTimer.unref();
+    } else {
+        showNow();
+    }
+};
+
+PictureFrameController.prototype._leaveEditorScreen = function () {
+    this._editorActive = false;
+    this._cancelEditorShowTimer();
+    if (this.renderer && this.renderer.mode === 'editor') {
+        this.renderer.hide();
+    }
+};
+
+PictureFrameController.prototype._presentEditor = function () {
+    if (!this._editorActive || !this._isEditorForeground() || !this._editorSession) return;
+    var sess = this._editorSession;
+    var photo = this.album.getPhoto(sess.photoId);
+    if (!photo) {
+        this.onGpuEditorCancel();
+        return;
+    }
+    var img = this.album.decodePhoto(photo.id);
+    if (!img) {
+        this.log.warn('editor photo unavailable: ' + photo.name);
+        this.onGpuEditorCancel();
+        return;
+    }
+    if (this.renderer && this.renderer.isAvailable()) {
+        this.renderer.showEditor(photo, img, sess.draftView);
+    } else {
+        this._fallbackFromGpuEditor(photo, img, sess.draftView);
+    }
+};
+
+PictureFrameController.prototype._openFallbackEditorWithImage = function (photo, img, draftView) {
+    this._editorFallbackPhotoId = photo.id;
+    this._editorFallbackImg = img;
+    this._editorFallbackView = viewport.normalizeView(
+        draftView || photo.view,
+        img.w,
+        img.h,
+        viewport.DEFAULT_VP_W,
+        viewport.DEFAULT_VP_H
+    );
+};
+
+PictureFrameController.prototype._fallbackFromGpuEditor = function (photo, img, draftView) {
+    this._openFallbackEditorWithImage(photo, img, draftView);
+    var self = this;
+    return this.renderFallbackEditor().then(function () {
+        return self.ui.open('EDITOR_FALLBACK');
+    }).then(function () {
+        return Promise.resolve(self.ui.close('EDITOR')).catch(function () {});
+    });
+};
+
 PictureFrameController.prototype.openCropEditor = function (photoId, origin) {
     var photo = this.album.getPhoto(photoId);
     if (!photo) return Promise.resolve();
-    var img = this.album.decodePhoto(photo.id);
-    if (!img) {
-        return this.showNotice('Photo Unavailable', 'Could not open this photo for framing.');
-    }
-
-    this._editorOrigin = origin || 'PHOTO_DETAIL';
+    var seq = ++this._editorOpenSeq;
+    var self = this;
     this.slideshow.stopTimer();
+    this._cancelFrameShowTimer();
 
-    if (this.renderer && this.renderer.isAvailable()) {
-        var self = this;
-        return this.ui.open('EDITOR').then(function () {
-            self.renderer.showEditor(photo, img);
+    return this.album.decodePhotoAsync(photo.id).then(function (img) {
+        if (seq !== self._editorOpenSeq || self._exiting) return;
+        var freshPhoto = self.album.getPhoto(photo.id);
+        if (!freshPhoto || !img) {
+            return self.showNotice('Photo Unavailable', 'Could not open this photo for framing.');
+        }
+
+        self._editorOrigin = origin || 'PHOTO_DETAIL';
+
+        if (self.renderer && self.renderer.isAvailable()) {
+            self._cancelEditorShowTimer();
+            self._editorActive = false;
+            self._editorOpening = true;
+            self._editorSession = {
+                photoId: freshPhoto.id,
+                origin: self._editorOrigin,
+                draftView: null
+            };
+            if (self.renderer.shown) {
+                self.renderer.hide();
+            }
+            return self.ui.open('EDITOR').then(function () {
+                if (seq !== self._editorOpenSeq) return;
+                if (self._isEditorForeground()) {
+                    self._editorOpening = false;
+                    self._syncForeground();
+                } else {
+                    self._scheduleForegroundSync();
+                }
+            }).catch(function (err) {
+                self._editorOpening = false;
+                self._editorSession = null;
+                self.log.warn('open EDITOR failed: ' + (err && err.message ? err.message : err));
+            });
+        }
+
+        // Software fallback editor via native RHMI listWithPreview
+        self._openFallbackEditorWithImage(freshPhoto, img, null);
+        return self.renderFallbackEditor().then(function () {
+            return self.ui.open('EDITOR_FALLBACK');
         });
-    }
-
-    // Software fallback editor via native RHMI listWithPreview
-    this._editorFallbackPhotoId = photo.id;
-    this._editorFallbackImg = img;
-    this._editorFallbackView = viewport.normalizeView(photo.view, img.w, img.h, viewport.DEFAULT_VP_W, viewport.DEFAULT_VP_H);
-    var self2 = this;
-    return this.renderFallbackEditor().then(function () {
-        return self2.ui.open('EDITOR_FALLBACK');
+    }).catch(function (err) {
+        self.log.warn('openCropEditor error: ' + (err && err.message ? err.message : err));
+        return self.showNotice('Photo Unavailable', 'Could not open this photo for framing.');
     });
 };
 
 PictureFrameController.prototype.onGpuEditorSave = function (photoId, newView) {
-    this.album.setPhotoView(photoId, newView);
+    this._editorOpening = false;
+    this._editorActive = false;
+    this._editorSession = null;
+    this._cancelEditorShowTimer();
+    try {
+        this.album.setPhotoView(photoId, newView);
+    } catch (err) {
+        this.log.warn('save photo view error: ' + (err && err.message ? err.message : err));
+    }
     if (this.renderer) {
         this.renderer.editorPhoto = null;
         this.renderer.hide();
@@ -1330,6 +1506,10 @@ PictureFrameController.prototype.onGpuEditorSave = function (photoId, newView) {
 };
 
 PictureFrameController.prototype.onGpuEditorCancel = function () {
+    this._editorOpening = false;
+    this._editorActive = false;
+    this._editorSession = null;
+    this._cancelEditorShowTimer();
     if (this.renderer) {
         this.renderer.editorPhoto = null;
         this.renderer.hide();
@@ -2210,6 +2390,9 @@ PictureFrameController.prototype._clearPreview = function (compName) {
 /* ---------------- Vehicle Sleep & Shutdown ---------------- */
 
 PictureFrameController.prototype.onVehicleSleep = function () {
+    this._editorOpening = false;
+    this._editorSession = null;
+    this._leaveEditorScreen();
     this._leaveFrameScreen();
     if (this.renderer) this.renderer.hide();
     if (this.lsReceiver) {

@@ -371,12 +371,14 @@ class RenderClient extends EventEmitter {
     }
     /**
      * Regions of pixmap id: rects [{ x, y, w, h }], data = the whole picture (w*h*bpp, rows top-down)
-     * from which the rects are cut. Returns false when not connected.
+     * from which the rects are cut. Pass retain=false to avoid pinning large pixel buffers in RAM.
+     * Returns false when not connected.
      */
-    pixels(id, rects, data) {
+    pixels(id, rects, data, retain) {
         const pm = this.pixmaps.get(id);
         if (!pm) throw new Error('pixels: no pixmap ' + id);
-        pm.last = data;
+        if (retain !== false) pm.last = data;
+        else pm.last = null;
         if (!this.ready || !this.native) return false;
         const bpp = pm.format === FORMATS.index8 ? 1 : 4;
         const rs = rects.slice(0, 64), parts = [];

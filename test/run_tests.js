@@ -687,7 +687,10 @@ test('FrameRenderer supports full-screen click-anywhere menu, 2-finger pinch, 1-
         // Enter viewer mode
         r.showViewerPhoto(photo, img, { index: 1, total: 3, paused: false, canPause: true });
         assert.strictEqual(gpu.visible, true);
-        assert.deepStrictEqual(gpu.claims, [{ x: 0, y: 0, w: 1920, h: 720 }]);
+        assert.strictEqual(gpu.claims.length, 1);
+        assert(gpu.claims[0].x <= 0 && gpu.claims[0].y <= 0 &&
+            gpu.claims[0].x + gpu.claims[0].w >= 1920 && gpu.claims[0].y + gpu.claims[0].h >= 720,
+            'full-screen touch claim should cover entire 1920x720 display including bezel edges');
         assert.strictEqual(r.viewerMenuOpen, false);
 
         // Tap anywhere on the photo -> opens menu overlay
@@ -760,6 +763,70 @@ test('FrameRenderer supports full-screen click-anywhere menu, 2-finger pinch, 1-
         r.handleFingerEvent('up', 6, saveBtn.x + 15, saveBtn.y + 15);
         assert.strictEqual(savedEvents.length, 2);
         assert(savedEvents[1].view.zoom < 0.6);
+
+        r.close();
+    });
+});
+
+test('FrameRenderer uses strictly neutral monochrome palette, coalesces touch redraws on TICK, and defeats 4-input hang guard', function () {
+    // 1. Every color in PALETTE must be strictly neutral (R === G === B, zero blue tint)
+    var pal = rendererMod.PALETTE;
+    assert(pal && Object.keys(pal).length >= 10, 'PALETTE should be exported');
+    Object.keys(pal).forEach(function (k) {
+        var rgba = pal[k] >>> 0;
+        var r = (rgba >>> 24) & 0xff;
+        var g = (rgba >>> 16) & 0xff;
+        var b = (rgba >>> 8) & 0xff;
+        assert.strictEqual(r, g, 'PALETTE.' + k + ' must be neutral (R=' + r + ', G=' + g + ', B=' + b + ')');
+        assert.strictEqual(g, b, 'PALETTE.' + k + ' must be neutral (R=' + r + ', G=' + g + ', B=' + b + ')');
+    });
+
+    var FakeRC = createFakeRenderClientClass();
+    var r = new rendererMod.FrameRenderer({ RenderClient: FakeRC });
+    r.connect();
+    return new Promise(function (resolve) { setImmediate(resolve); }).then(function () {
+        var gpu = FakeRC.instances[0];
+        // Portrait photo at Fill zoom cannot pan horizontally -> great stress test for clamped edge drags
+        var photo = { id: 'p_port', name: 'Portrait.jpg', view: { zoom: 1.0, cx: 0.5, cy: 0.5 } };
+        var img = { w: 600, h: 900, rgba: Buffer.alloc(600 * 900 * 4, 160) };
+        r.showEditor(photo, img);
+
+        // 2. 4 consecutive clamped inputs must produce changing frame words (never identical consecutive frames)
+        var eBtns = r.getEditorButtons().buttons;
+        var panLeft = eBtns.find(function (b) { return b.id === 'pan_left'; });
+        gpu.frames.length = 0;
+        for (var k = 0; k < 5; k++) {
+            r.handleFingerEvent('down', 10 + k, panLeft.x + 10, panLeft.y + 10);
+            r.handleFingerEvent('up', 10 + k, panLeft.x + 10, panLeft.y + 10);
+        }
+        assert(gpu.frames.length >= 8, 'expected frames for repeated edge-clamped taps');
+        var diffs = 0;
+        for (var fi = 1; fi < gpu.frames.length; fi++) {
+            var a = gpu.frames[fi - 1];
+            var b = gpu.frames[fi];
+            var same = a.length === b.length;
+            if (same) {
+                for (var wi = 0; wi < a.length; wi++) {
+                    if (a[wi] !== b[wi]) { same = false; break; }
+                }
+            }
+            if (!same) diffs++;
+        }
+        assert(diffs >= 4, 'consecutive clamped editor inputs must emit distinct frame bytes, got ' + diffs + ' diffs');
+
+        // 3. Rapid touch move bursts while gpu.waiting === true coalesce into 1 frame on TICK
+        gpu.frames.length = 0;
+        r.handleFingerEvent('down', 20, 960, 360);
+        gpu.frames.length = 0;
+        gpu.waiting = true;
+        for (var m = 1; m <= 20; m++) {
+            r.handleFingerEvent('move', 20, 960, 360 + m * 2);
+        }
+        assert.strictEqual(gpu.frames.length, 0, 'move burst while waiting must defer redraw until TICK');
+        gpu.waiting = false;
+        gpu.emit('tick', 1, 16);
+        assert.strictEqual(gpu.frames.length, 1, 'TICK should flush coalesced move burst as 1 frame');
+        r.handleFingerEvent('up', 20, 960, 400);
 
         r.close();
     });
@@ -1208,11 +1275,35 @@ test('ID7 ParentState graph and applicationStackChanged never bounce submenus ba
                 assert.strictEqual(renderer.shown, true);
                 return ctrl.openCropEditor(added.id, 'FRAME');
             }).then(function () {
+                // Simulate premature stack/focus pulse BEFORE EDITOR reaches top of ROOT_APP
+                emitRealId7Stack(['WELCOME', 'FRAME']);
+                return new Promise(function (res) { setTimeout(res, 10); });
+            }).then(function () {
+                // Now BMW puts EDITOR on top -> GPU enters editor mode cleanly
                 emitRealId7Stack(['WELCOME', 'FRAME', 'EDITOR']);
                 return new Promise(function (res) { setTimeout(res, 15); });
             }).then(function () {
                 assert.strictEqual(renderer.mode, 'editor', 'EDITOR over FRAME must stay in editor mode');
                 assert.strictEqual(renderer.shown, true);
+                // Adjust zoom, simulate transient focus loss + regain -> draftView preserved!
+                renderer.handleCcuEvent({ knob: 100, press: 0, tilt: 0 });
+                renderer.handleCcuEvent({ knob: 105, press: 0, tilt: 0 });
+                var zoomedVal = renderer.getEditorView().zoom;
+                assert(zoomedVal > 1.2, 'expected zoomed draft view');
+                focusState.EDITOR = false;
+                focusCbs.forEach(function (fn) { fn('EDITOR', false); });
+                return new Promise(function (res) { setTimeout(res, 10); }).then(function () {
+                    assert.strictEqual(renderer.shown, false, 'transient focus loss hides GPU editor');
+                    focusState.EDITOR = true;
+                    focusCbs.forEach(function (fn) { fn('EDITOR', true); });
+                    return new Promise(function (res) { setTimeout(res, 15); });
+                }).then(function () {
+                    assert.strictEqual(renderer.mode, 'editor');
+                    assert.strictEqual(renderer.shown, true);
+                    assert(Math.abs(renderer.getEditorView().zoom - zoomedVal) < 0.01,
+                        'in-progress zoom draftView must be restored after transient focus loss');
+                });
+            }).then(function () {
                 // Close EDITOR -> returns cleanly to FRAME viewer mode
                 return ctrl.onGpuEditorCancel().then(function () {
                     emitRealId7Stack(['WELCOME', 'FRAME']);

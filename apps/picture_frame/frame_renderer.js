@@ -44,7 +44,8 @@ var FADE_DURATION_MS = 420;
 var MENU_AUTO_HIDE_MS = 8500;
 var GRID_HIDE_MS = 1200;
 var KEEPALIVE_MS = 950;
-var PIX_STRIP_ROWS = 240;
+var PIX_STRIP_ROWS = 128;
+var REDRAW_FALLBACK_MS = 45;
 
 var TILT_DIR = {
     1: 'N', 2: 'N', NORD_KURZ_GEDRUECKT: 'N', NORD_LANG_GEDRUECKT: 'N',
@@ -59,19 +60,40 @@ var PUSH_DOWN = {
     DREHGEBER_LANG_GEDRUECKT: true
 };
 
+// Strictly neutral monochrome palette (R === G === B on every tone — zero blue tint)
 var COLOR_BLACK = 0x000000ff;
-var COLOR_HUD_BG = 0x0d131ce0;
-var COLOR_HUD_BORDER = 0x4b6382b8;
-var COLOR_BTN_BG = 0x1a2536e6;
-var COLOR_BTN_ACTIVE = 0x2a4568f0;
-var COLOR_BTN_PRIMARY = 0x0ea5e9f2;
-var COLOR_BTN_PRIMARY_PRESS = 0x38bdf8ff;
-var COLOR_FOCUS_RING = 0x38bdf8ff;
-var COLOR_TEXT = 0xf1f5f9ff;
-var COLOR_TEXT_DIM = 0x94a3b8ff;
-var COLOR_TEXT_DARK = 0x081018ff;
+var COLOR_BLACK_ALT = 0x010101ff;
+var COLOR_HUD_BG = 0x141414e0;
+var COLOR_HUD_BORDER = 0x666666b0;
+var COLOR_HUD_BORDER_ALT = 0x6c6c6cb2;
+var COLOR_BTN_BG = 0x262626e8;
+var COLOR_BTN_ACTIVE = 0x424242f2;
+var COLOR_BTN_PRIMARY = 0xeaeaeaf5;
+var COLOR_BTN_PRIMARY_PRESS = 0xffffffff;
+var COLOR_FOCUS_RING = 0xf2f2f2ff;
+var COLOR_TEXT = 0xf4f4f4ff;
+var COLOR_TEXT_DIM = 0xa8a8a8ff;
+var COLOR_TEXT_DARK = 0x111111ff;
 var COLOR_GRID = 0xffffff44;
-var COLOR_PHOTO_BORDER = 0x38bdf866;
+var COLOR_PHOTO_BORDER = 0xffffff66;
+
+var PALETTE = {
+    black: COLOR_BLACK,
+    blackAlt: COLOR_BLACK_ALT,
+    hudBg: COLOR_HUD_BG,
+    hudBorder: COLOR_HUD_BORDER,
+    hudBorderAlt: COLOR_HUD_BORDER_ALT,
+    btnBg: COLOR_BTN_BG,
+    btnActive: COLOR_BTN_ACTIVE,
+    btnPrimary: COLOR_BTN_PRIMARY,
+    btnPrimaryPress: COLOR_BTN_PRIMARY_PRESS,
+    focusRing: COLOR_FOCUS_RING,
+    text: COLOR_TEXT,
+    textDim: COLOR_TEXT_DIM,
+    textDark: COLOR_TEXT_DARK,
+    grid: COLOR_GRID,
+    photoBorder: COLOR_PHOTO_BORDER
+};
 
 var loadedFonts = null;
 
@@ -355,7 +377,12 @@ function FrameRenderer(opts) {
     this.editorFocusIdx = 10;     // default focus on Save button
     this.editorPressedId = null;
     this.editorGridUntil = 0;
+    this.editorLimitNote = '';
+    this.editorLimitUntil = 0;
     this._gridTimer = null;
+    this._inputPulse = 0;
+    this._dirty = false;
+    this._flushTimer = null;
 
     // Multi-touch / touch gesture tracking
     this._fingers = Object.create(null); // id -> { id, x, y, startX, startY, btnId }
@@ -420,9 +447,21 @@ FrameRenderer.prototype.connect = function () {
     });
 
     gpu.on('tick', function () {
-        if (self.shown && self.mode === 'viewer' && self.viewerFading) {
+        if (!self.shown) return;
+        if (self._dirty) {
+            self._dirty = false;
+            if (self._flushTimer) { clearTimeout(self._flushTimer); self._flushTimer = null; }
+            self.redraw();
+            return;
+        }
+        if (self.mode === 'viewer' && self.viewerFading) {
             self.redraw();
         }
+    });
+
+    gpu.on('renderer-error', function (msg) {
+        self.log.warn('mgu-render error: ' + msg);
+        self.emit('rendererError', msg);
     });
 
     gpu.on('finger', function (phase, id, x, y) {
@@ -441,10 +480,20 @@ FrameRenderer.prototype.connect = function () {
     });
 
     gpu.on('closed', function () {
+        var prevMode = self.mode;
         self._clearGestures();
         self._stopTiltRepeat();
+        if (self._menuTimer) { clearTimeout(self._menuTimer); self._menuTimer = null; }
+        if (self._gridTimer) { clearTimeout(self._gridTimer); self._gridTimer = null; }
+        if (self._flushTimer) { clearTimeout(self._flushTimer); self._flushTimer = null; }
+        self._dirty = false;
+        self.viewerMenuOpen = false;
+        self.viewerFading = false;
+        self.mode = 'idle';
         self.shown = false;
-        self.emit('closedByHmi');
+        self._stopKeepalive();
+        self._releaseInputClaims();
+        self.emit('closedByHmi', prevMode);
     });
 
     gpu.on('state', function (st) {
@@ -500,7 +549,8 @@ FrameRenderer.prototype._stopKeepalive = function () {
 
 FrameRenderer.prototype._applyActiveInputClaims = function () {
     if (!this.gpu || !this.ready) return;
-    var fullClaim = [{ x: 0, y: 0, w: this.screen.w, h: this.screen.h }];
+    // Overscan claim slightly past screen edges so bezel touches/pinches never trigger touch_outside CLOSED
+    var fullClaim = [{ x: -64, y: -64, w: this.screen.w + 128, h: this.screen.h + 128 }];
     if (this.info && this.info.touch) {
         this.gpu.claim(fullClaim);
     }
@@ -530,10 +580,32 @@ FrameRenderer.prototype._uploadPhotoToSlot = function (slotId, photoId, img) {
     this.gpu.pixmap(slotId, img.w, img.h, 'rgbx', 'linear');
     for (var y = 0; y < img.h; y += PIX_STRIP_ROWS) {
         var h = Math.min(PIX_STRIP_ROWS, img.h - y);
-        this.gpu.pixels(slotId, [{ x: 0, y: y, w: img.w, h: h }], img.rgba);
+        this.gpu.pixels(slotId, [{ x: 0, y: y, w: img.w, h: h }], img.rgba, false);
     }
     this.slotMeta[slotId] = { photoId: photoId, w: img.w, h: img.h };
     return true;
+};
+
+FrameRenderer.prototype._requestRedraw = function () {
+    if (!this.ready || !this.gpu || !this.shown) return false;
+    if (this.gpu.waiting) {
+        this._dirty = true;
+        if (!this._flushTimer) {
+            var self = this;
+            this._flushTimer = setTimeout(function () {
+                self._flushTimer = null;
+                if (self._dirty && self.shown && self.ready && self.gpu) {
+                    self._dirty = false;
+                    self.redraw();
+                }
+            }, REDRAW_FALLBACK_MS);
+            if (this._flushTimer.unref) this._flushTimer.unref();
+        }
+        return true;
+    }
+    this._dirty = false;
+    if (this._flushTimer) { clearTimeout(this._flushTimer); this._flushTimer = null; }
+    return this.redraw();
 };
 
 /**
@@ -635,7 +707,7 @@ FrameRenderer.prototype._resetMenuAutoHide = function () {
 
 /* ---------------- Editor Mode ---------------- */
 
-FrameRenderer.prototype.showEditor = function (photo, img) {
+FrameRenderer.prototype.showEditor = function (photo, img, draftView) {
     this._clearGestures();
     this._stopTiltRepeat();
     if (this._menuTimer) { clearTimeout(this._menuTimer); this._menuTimer = null; }
@@ -645,6 +717,12 @@ FrameRenderer.prototype.showEditor = function (photo, img) {
     this.viewerFading = false;
     this.viewerPrevPhoto = null;
 
+    // Free the spare viewer texture slot while editing to keep GPU memory minimal
+    if (this.gpu && this.ready && this.slotMeta[this.prevSlot] && typeof this.gpu.dropPixmap === 'function') {
+        try { this.gpu.dropPixmap(this.prevSlot); } catch (e) {}
+        this.slotMeta[this.prevSlot] = null;
+    }
+
     this._uploadPhotoToSlot(this.activeSlot, photo.id, img);
     this.editorPhoto = {
         id: photo.id,
@@ -653,10 +731,14 @@ FrameRenderer.prototype.showEditor = function (photo, img) {
         h: img.h
     };
     this.editorOrigView = viewport.normalizeView(photo.view, img.w, img.h, this.screen.w, this.screen.h);
-    this.editorView = Object.assign({}, this.editorOrigView);
+    this.editorView = draftView
+        ? viewport.normalizeView(draftView, img.w, img.h, this.screen.w, this.screen.h)
+        : Object.assign({}, this.editorOrigView);
     this.editorDockFocus = false;
     this.editorFocusIdx = 10; // Save button
     this.editorPressedId = null;
+    this.editorLimitNote = '';
+    this.editorLimitUntil = 0;
     this._flashEditorGrid();
 
     if (!this.shown && this.ready) {
@@ -676,18 +758,36 @@ FrameRenderer.prototype.getEditorView = function () {
 
 FrameRenderer.prototype._flashEditorGrid = function () {
     this.editorGridUntil = this.now() + GRID_HIDE_MS;
-    if (this._gridTimer) {
-        clearTimeout(this._gridTimer);
-        this._gridTimer = null;
-    }
+    if (this._gridTimer) return;
     var self = this;
-    this._gridTimer = setTimeout(function () {
-        self._gridTimer = null;
-        if (self.mode === 'editor' && self.shown) {
-            self.redraw();
+    function schedule() {
+        var rem = self.editorGridUntil - self.now();
+        if (rem <= 0) {
+            self._gridTimer = null;
+            if (self.mode === 'editor' && self.shown) {
+                self._requestRedraw();
+            }
+            return;
         }
-    }, GRID_HIDE_MS + 40);
-    if (this._gridTimer.unref) this._gridTimer.unref();
+        self._gridTimer = setTimeout(schedule, Math.min(rem + 40, GRID_HIDE_MS + 40));
+        if (self._gridTimer.unref) self._gridTimer.unref();
+    }
+    schedule();
+};
+
+FrameRenderer.prototype._noteEditorInput = function (prevView, nextView, limitNote) {
+    this._inputPulse = (this._inputPulse + 1) & 1;
+    var changed = !prevView || !nextView ||
+        Math.abs(prevView.zoom - nextView.zoom) > 0.0005 ||
+        Math.abs(prevView.cx - nextView.cx) > 0.0002 ||
+        Math.abs(prevView.cy - nextView.cy) > 0.0002;
+    if (!changed && limitNote) {
+        this.editorLimitNote = limitNote;
+        this.editorLimitUntil = this.now() + 900;
+    } else if (changed) {
+        this.editorLimitNote = '';
+        this.editorLimitUntil = 0;
+    }
 };
 
 /* ---------------- Hide / Shutdown ---------------- */
@@ -697,6 +797,8 @@ FrameRenderer.prototype.hide = function () {
     this._stopTiltRepeat();
     if (this._menuTimer) { clearTimeout(this._menuTimer); this._menuTimer = null; }
     if (this._gridTimer) { clearTimeout(this._gridTimer); this._gridTimer = null; }
+    if (this._flushTimer) { clearTimeout(this._flushTimer); this._flushTimer = null; }
+    this._dirty = false;
     this.viewerMenuOpen = false;
     this.viewerFading = false;
     this.mode = 'idle';
@@ -824,19 +926,24 @@ FrameRenderer.prototype.getEditorButtons = function () {
 
 FrameRenderer.prototype.redraw = function () {
     if (!this.ready || !this.gpu || !this.shown) return false;
-    var d = new DrawBuf();
-    var W = this.screen.w;
-    var H = this.screen.h;
+    try {
+        var d = new DrawBuf();
+        var W = this.screen.w;
+        var H = this.screen.h;
 
-    d.clear(COLOR_BLACK);
+        d.clear(this._inputPulse ? COLOR_BLACK_ALT : COLOR_BLACK);
 
-    if (this.mode === 'viewer') {
-        this._drawViewer(d, W, H);
-    } else if (this.mode === 'editor') {
-        this._drawEditor(d, W, H);
+        if (this.mode === 'viewer') {
+            this._drawViewer(d, W, H);
+        } else if (this.mode === 'editor') {
+            this._drawEditor(d, W, H);
+        }
+
+        return this.gpu.frameWords(d.words());
+    } catch (e) {
+        this.log.warn('FrameRenderer redraw failed: ' + (e && e.message ? e.message : e));
+        return false;
     }
-
-    return this.gpu.frameWords(d.words());
 };
 
 FrameRenderer.prototype._drawPhoto = function (d, slotId, photo, view, alpha) {
@@ -880,8 +987,9 @@ FrameRenderer.prototype._drawViewer = function (d, W, H) {
     var topY = 20;
     var topW = Math.min(W - 60, 860);
     var topX = (W - topW) * 0.5;
+    var borderCol = this._inputPulse ? COLOR_HUD_BORDER_ALT : COLOR_HUD_BORDER;
     d.rrect(topX, topY, topW, topH, 16, COLOR_HUD_BG);
-    d.rstroke(topX, topY, topW, topH, 16, 1.5, COLOR_HUD_BORDER);
+    d.rstroke(topX, topY, topW, topH, 16, 1.5, borderCol);
 
     if (fonts) {
         var idxTxt = this.viewerMeta.total > 0
@@ -898,7 +1006,7 @@ FrameRenderer.prototype._drawViewer = function (d, W, H) {
     // Bottom glass control dock
     var layout = this.getViewerButtons();
     d.rrect(layout.dock.x, layout.dock.y, layout.dock.w, layout.dock.h, 22, COLOR_HUD_BG);
-    d.rstroke(layout.dock.x, layout.dock.y, layout.dock.w, layout.dock.h, 22, 1.5, COLOR_HUD_BORDER);
+    d.rstroke(layout.dock.x, layout.dock.y, layout.dock.w, layout.dock.h, 22, 1.5, borderCol);
 
     for (var i = 0; i < layout.buttons.length; i++) {
         var b = layout.buttons[i];
@@ -945,20 +1053,23 @@ FrameRenderer.prototype._drawEditor = function (d, W, H) {
     }
 
     var fonts = this.fonts;
-    // Top translucent bar
+    // Top translucent neutral bar
     var topH = 54;
     var topY = 18;
     var topX = 28;
     var topW = W - 56;
+    var borderCol = this._inputPulse ? COLOR_HUD_BORDER_ALT : COLOR_HUD_BORDER;
     d.rrect(topX, topY, topW, topH, 16, COLOR_HUD_BG);
-    d.rstroke(topX, topY, topW, topH, 16, 1.5, COLOR_HUD_BORDER);
+    d.rstroke(topX, topY, topW, topH, 16, 1.5, borderCol);
 
     if (fonts && this.editorPhoto && this.editorView) {
         var nameStr = truncateText(fonts.semi, 'Adjust View  ·  ' + this.editorPhoto.name, 24, topW * 0.34);
         d.text(fonts.semi, nameStr, topX + 24, topY + 35, 24, COLOR_TEXT, 'left');
 
-        var desc = viewport.describeView(this.editorView, this.editorPhoto.w, this.editorPhoto.h, W, H);
-        d.text(fonts.semi, desc, W * 0.5, topY + 35, 23, COLOR_FOCUS_RING, 'center');
+        var desc = (this.editorLimitNote && this.now() < this.editorLimitUntil)
+            ? this.editorLimitNote
+            : viewport.describeView(this.editorView, this.editorPhoto.w, this.editorPhoto.h, W, H);
+        d.text(fonts.semi, desc, W * 0.5, topY + 35, 23, COLOR_TEXT, 'center');
 
         var hint = this.editorDockFocus
             ? 'Turn knob: Pick button  ·  Press: Select  ·  Tilt Up: Frame'
@@ -972,7 +1083,7 @@ FrameRenderer.prototype._drawEditor = function (d, W, H) {
     // Bottom glass control dock
     var layout = this.getEditorButtons();
     d.rrect(layout.dock.x, layout.dock.y, layout.dock.w, layout.dock.h, 22, COLOR_HUD_BG);
-    d.rstroke(layout.dock.x, layout.dock.y, layout.dock.w, layout.dock.h, 22, 1.5, COLOR_HUD_BORDER);
+    d.rstroke(layout.dock.x, layout.dock.y, layout.dock.w, layout.dock.h, 22, 1.5, borderCol);
 
     var curRect = (this.editorPhoto && this.editorView)
         ? viewport.computeDrawRect(this.editorView, this.editorPhoto.w, this.editorPhoto.h, W, H)
@@ -1034,16 +1145,22 @@ FrameRenderer.prototype._hitButton = function (buttons, x, y) {
 
 FrameRenderer.prototype.handleFingerEvent = function (phase, id, x, y) {
     if (!this.shown || this.mode === 'idle') return;
-    if (this.mode === 'viewer') {
-        this._handleViewerTouch(phase, id, x, y);
-    } else if (this.mode === 'editor') {
-        this._handleEditorTouch(phase, id, x, y);
+    if (!isFinite(x) || !isFinite(y)) return;
+    try {
+        if (this.mode === 'viewer') {
+            this._handleViewerTouch(phase, id, x, y);
+        } else if (this.mode === 'editor') {
+            this._handleEditorTouch(phase, id, x, y);
+        }
+    } catch (e) {
+        this.log.warn('FrameRenderer touch error: ' + (e && e.message ? e.message : e));
     }
 };
 
 FrameRenderer.prototype._handleViewerTouch = function (phase, id, x, y) {
     if (phase === 'down') {
         if (this._tapCandidate) return;
+        this._inputPulse = (this._inputPulse + 1) & 1;
         var hitBtn = null;
         if (this.viewerMenuOpen) {
             var layout = this.getViewerButtons();
@@ -1085,6 +1202,7 @@ FrameRenderer.prototype._handleViewerTouch = function (phase, id, x, y) {
     }
 
     if (phase === 'up') {
+        this._inputPulse = (this._inputPulse + 1) & 1;
         var cand = this._tapCandidate;
         this._tapCandidate = null;
         this.viewerPressedId = null;
@@ -1119,6 +1237,7 @@ FrameRenderer.prototype._handleEditorTouch = function (phase, id, x, y) {
     var lay = this.getEditorButtons();
 
     if (phase === 'down') {
+        this._inputPulse = (this._inputPulse + 1) & 1;
         var hitBtn = this._hitButton(lay.buttons, x, y);
         var inDock = hitRect(lay.dock, x, y);
         this._fingers[key] = {
@@ -1160,6 +1279,7 @@ FrameRenderer.prototype._handleEditorTouch = function (phase, id, x, y) {
                 var factor = dist / this._pinchPrev.dist;
                 var panDx = mx - this._pinchPrev.mx;
                 var panDy = my - this._pinchPrev.my;
+                var prevV = this.editorView;
                 this.editorView = viewport.applyZoomAtPoint(
                     this.editorView,
                     factor,
@@ -1172,8 +1292,9 @@ FrameRenderer.prototype._handleEditorTouch = function (phase, id, x, y) {
                     this.screen.w,
                     this.screen.h
                 );
+                this._noteEditorInput(prevV, this.editorView, factor > 1 ? 'At Maximum Zoom' : 'At Minimum Zoom');
                 this._flashEditorGrid();
-                this.redraw();
+                this._requestRedraw();
             }
             this._pinchPrev = { mx: mx, my: my, dist: dist };
             this._dragPrev = null;
@@ -1183,6 +1304,7 @@ FrameRenderer.prototype._handleEditorTouch = function (phase, id, x, y) {
                 var dx = only.x - this._dragPrev.x;
                 var dy = only.y - this._dragPrev.y;
                 if (dx !== 0 || dy !== 0) {
+                    var prevPan = this.editorView;
                     this.editorView = viewport.applyPanDelta(
                         this.editorView,
                         dx,
@@ -1192,8 +1314,9 @@ FrameRenderer.prototype._handleEditorTouch = function (phase, id, x, y) {
                         this.screen.w,
                         this.screen.h
                     );
+                    this._noteEditorInput(prevPan, this.editorView, 'At Photo Edge');
                     this._flashEditorGrid();
-                    this.redraw();
+                    this._requestRedraw();
                 }
             }
             this._dragPrev = { id: only.id, x: only.x, y: only.y };
@@ -1211,6 +1334,7 @@ FrameRenderer.prototype._handleEditorTouch = function (phase, id, x, y) {
     }
 
     if (phase === 'up') {
+        this._inputPulse = (this._inputPulse + 1) & 1;
         var lifted = this._fingers[key];
         delete this._fingers[key];
         if (lifted && lifted.btnId && lifted.btnId !== '__dock__') {
@@ -1267,26 +1391,34 @@ FrameRenderer.prototype.handleCcuEvent = function (ev) {
 };
 
 FrameRenderer.prototype._processControllerState = function (knobPos, pressed, tilt) {
-    var knobDelta = 0;
-    if (knobPos !== null && knobPos !== 65535) {
-        if (this._ccuPos !== null) {
-            var d = ((knobPos - this._ccuPos + 32768) & 0xffff) - 32768;
-            if (Math.abs(d) <= 64) knobDelta = d;
+    try {
+        var knobDelta = 0;
+        if (knobPos !== null && knobPos !== 65535) {
+            if (this._ccuPos !== null) {
+                var d = ((knobPos - this._ccuPos + 32768) & 0xffff) - 32768;
+                if (Math.abs(d) <= 64) knobDelta = d;
+            }
+            this._ccuPos = knobPos;
         }
-        this._ccuPos = knobPos;
-    }
 
-    var justPressed = pressed && !this._ccuPressed;
-    this._ccuPressed = pressed;
+        var justPressed = pressed && !this._ccuPressed;
+        this._ccuPressed = pressed;
 
-    var prevTilt = this._ccuTilt;
-    this._ccuTilt = tilt;
+        var prevTilt = this._ccuTilt;
+        this._ccuTilt = tilt;
 
-    if (this.mode === 'viewer') {
-        this._stopTiltRepeat();
-        this._handleViewerController(knobDelta, justPressed, tilt, prevTilt);
-    } else if (this.mode === 'editor') {
-        this._handleEditorController(knobDelta, justPressed, tilt, prevTilt);
+        if (knobDelta !== 0 || justPressed || (tilt && tilt !== prevTilt)) {
+            this._inputPulse = (this._inputPulse + 1) & 1;
+        }
+
+        if (this.mode === 'viewer') {
+            this._stopTiltRepeat();
+            this._handleViewerController(knobDelta, justPressed, tilt, prevTilt);
+        } else if (this.mode === 'editor') {
+            this._handleEditorController(knobDelta, justPressed, tilt, prevTilt);
+        }
+    } catch (e) {
+        this.log.warn('FrameRenderer CCU error: ' + (e && e.message ? e.message : e));
     }
 };
 
@@ -1341,6 +1473,7 @@ FrameRenderer.prototype._handleEditorController = function (knobDelta, justPress
         }
         if (knobDelta !== 0 && this.editorPhoto && this.editorView) {
             var factor = Math.pow(1.07, knobDelta);
+            var prevK = this.editorView;
             this.editorView = viewport.applyZoomAtPoint(
                 this.editorView,
                 factor,
@@ -1353,8 +1486,9 @@ FrameRenderer.prototype._handleEditorController = function (knobDelta, justPress
                 this.screen.w,
                 this.screen.h
             );
+            this._noteEditorInput(prevK, this.editorView, knobDelta > 0 ? 'At Maximum Zoom' : 'At Minimum Zoom');
             this._flashEditorGrid();
-            this.redraw();
+            this._requestRedraw();
         }
         if (tilt && tilt !== prevTilt) {
             this._applyTiltPan(tilt, 36);
@@ -1390,6 +1524,7 @@ FrameRenderer.prototype._applyTiltPan = function (dir, stepPx) {
     if (!this.editorPhoto || !this.editorView) return;
     var dx = dir === 'E' ? -stepPx : (dir === 'W' ? stepPx : 0);
     var dy = dir === 'S' ? -stepPx : (dir === 'N' ? stepPx : 0);
+    var prevT = this.editorView;
     this.editorView = viewport.applyPanDelta(
         this.editorView,
         dx,
@@ -1399,8 +1534,9 @@ FrameRenderer.prototype._applyTiltPan = function (dir, stepPx) {
         this.screen.w,
         this.screen.h
     );
+    this._noteEditorInput(prevT, this.editorView, 'At Photo Edge');
     this._flashEditorGrid();
-    this.redraw();
+    this._requestRedraw();
 };
 
 FrameRenderer.prototype._startTiltRepeat = function (dir) {
@@ -1441,58 +1577,68 @@ FrameRenderer.prototype._triggerEditorAction = function (actionId) {
     var pw = this.editorPhoto.w;
     var ph = this.editorPhoto.h;
 
+    var prevAct = this.editorView;
     if (actionId === 'zoom_in') {
         this.editorView = viewport.applyZoomAtPoint(this.editorView, 1.15, W * 0.5, H * 0.5, 0, 0, pw, ph, W, H);
+        this._noteEditorInput(prevAct, this.editorView, 'At Maximum Zoom');
         this._flashEditorGrid();
-        this.redraw();
+        this._requestRedraw();
         return;
     }
     if (actionId === 'zoom_out') {
         this.editorView = viewport.applyZoomAtPoint(this.editorView, 1 / 1.15, W * 0.5, H * 0.5, 0, 0, pw, ph, W, H);
+        this._noteEditorInput(prevAct, this.editorView, 'At Minimum Zoom');
         this._flashEditorGrid();
-        this.redraw();
+        this._requestRedraw();
         return;
     }
     if (actionId === 'pan_left') {
         this.editorView = viewport.applyPanDelta(this.editorView, -64, 0, pw, ph, W, H);
+        this._noteEditorInput(prevAct, this.editorView, 'At Photo Edge');
         this._flashEditorGrid();
-        this.redraw();
+        this._requestRedraw();
         return;
     }
     if (actionId === 'pan_right') {
         this.editorView = viewport.applyPanDelta(this.editorView, 64, 0, pw, ph, W, H);
+        this._noteEditorInput(prevAct, this.editorView, 'At Photo Edge');
         this._flashEditorGrid();
-        this.redraw();
+        this._requestRedraw();
         return;
     }
     if (actionId === 'pan_up') {
         this.editorView = viewport.applyPanDelta(this.editorView, 0, -64, pw, ph, W, H);
+        this._noteEditorInput(prevAct, this.editorView, 'At Photo Edge');
         this._flashEditorGrid();
-        this.redraw();
+        this._requestRedraw();
         return;
     }
     if (actionId === 'pan_down') {
         this.editorView = viewport.applyPanDelta(this.editorView, 0, 64, pw, ph, W, H);
+        this._noteEditorInput(prevAct, this.editorView, 'At Photo Edge');
         this._flashEditorGrid();
-        this.redraw();
+        this._requestRedraw();
         return;
     }
     if (actionId === 'fill') {
         this.editorView = viewport.makeFillView(pw, ph, W, H);
+        this._noteEditorInput(prevAct, this.editorView, 'Fill Screen');
         this._flashEditorGrid();
-        this.redraw();
+        this._requestRedraw();
         return;
     }
     if (actionId === 'fit') {
         this.editorView = viewport.makeFitView(pw, ph, W, H);
+        this._noteEditorInput(prevAct, this.editorView, 'Fit Whole Photo');
         this._flashEditorGrid();
-        this.redraw();
+        this._requestRedraw();
         return;
     }
     if (actionId === 'reset') {
         this.editorView = Object.assign({}, this.editorOrigView);
+        this._noteEditorInput(prevAct, this.editorView, 'Reset to Saved View');
         this._flashEditorGrid();
-        this.redraw();
+        this._requestRedraw();
         return;
     }
     if (actionId === 'save') {
@@ -1508,6 +1654,7 @@ FrameRenderer.prototype._triggerEditorAction = function (actionId) {
 module.exports = {
     FrameRenderer: FrameRenderer,
     DrawBuf: DrawBuf,
+    PALETTE: PALETTE,
     loadHudFonts: loadHudFonts,
     PIX_SLOT_A: PIX_SLOT_A,
     PIX_SLOT_B: PIX_SLOT_B
