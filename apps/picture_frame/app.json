@@ -37,18 +37,17 @@
   },
   "screens": [
     {
-      "name": "WELCOME",
+      "name": "HOME",
       "kind": "menu",
       "title": "Picture Frame",
       "items": [
-        ["header", "WLC_HDR", "Welcome to Picture Frame"],
-        ["text3", "WLC_INTRO", "Set up a favorite photo or photo album to display full-screen on your iDrive display."],
-        ["text", "WLC_COUNT", "", {"2": 0}],
-        ["tworow", "BTN_WLC_USB", "Copy from USB Drive", "Browse a USB drive to add photos"],
-        ["tworow", "BTN_WLC_LOCALSEND", "Receive via LocalSend", "Send photos wirelessly from your phone"],
-        ["tworow", "BTN_WLC_PHOTOS", "My Photos", "Choose, reorder, and frame your photos", {"2": 0}],
-        ["tworow", "BTN_WLC_SETTINGS", "Slideshow Settings", "Set slide duration and playback order"],
-        ["tworow", "BTN_WLC_START", "Start Picture Frame", "Show your photos full-screen", {"2": 0}]
+        ["header", "HOME_HDR", "Welcome to Picture Frame"],
+        ["text3", "HOME_SUB", "Add photos in Photos to display them full-screen on your iDrive display."],
+        ["tworow", "BTN_HOME_START", "Start Picture Frame", "Show your photos full-screen", {"2": 0}],
+        ["tworow", "BTN_HOME_PHOTOS", "Photos", "No photos yet · Add from USB or LocalSend"],
+        ["tworow", "BTN_HOME_SLIDESHOW", "Slideshow", "15 seconds · Default Order · Smooth Fade"],
+        ["tworow", "BTN_HOME_ABOUT", "About", "Picture Frame"],
+        ["button", "BTN_HOME_EXIT", "Exit Picture Frame"]
       ]
     },
     {
@@ -61,36 +60,16 @@
       ]
     },
     {
-      "name": "SETTINGS",
-      "kind": "menu",
-      "title": "Picture Frame Settings",
-      "parentState": "WELCOME",
-      "items": [
-        ["header", "SET_HDR", "Picture Frame"],
-        ["tworow", "BTN_SET_RESUME", "View Picture Frame", "Return to full-screen photos"],
-        ["tworow", "BTN_SET_PHOTOS", "My Photos", "Choose, reorder, and adjust framing"],
-        ["tworow", "BTN_SET_ADD_USB", "Add from USB Drive", "Copy photos from a USB drive"],
-        ["tworow", "BTN_SET_ADD_LS", "Receive via LocalSend", "Send photos wirelessly from your phone"],
-        ["separator", "SET_SEP_1", ""],
-        ["header", "SET_SLIDE_HDR", "Slideshow"],
-        ["tworow", "BTN_SET_INTERVAL", "Slide Duration", "15 seconds"],
-        ["tworow", "BTN_SET_ORDER", "Startup & Playback Order", "Default Order"],
-        ["tworow", "BTN_SET_TRANSITION", "Transition", "Smooth Fade"],
-        ["separator", "SET_SEP_2", ""],
-        ["tworow", "SET_STORAGE", "Saved Photos", "0 photos"],
-        ["tworow", "BTN_SET_CLEAR_ALL", "Remove All Photos", "Clear all photos stored in this app"],
-        ["tworow", "BTN_SET_ABOUT", "About", "Picture Frame"],
-        ["button", "BTN_SET_EXIT", "Exit Picture Frame"]
-      ]
-    },
-    {
-      "name": "MY_PHOTOS",
+      "name": "PHOTOS",
       "kind": "listWithPreview",
-      "title": "My Photos",
-      "parentState": "WELCOME",
+      "title": "Photos",
+      "parentState": "HOME",
       "previewName": "LIB_PREVIEW",
       "items": [
-        ["header", "LIB_HDR", "My Photos"],
+        ["header", "LIB_HDR", "Photos"],
+        ["tworow", "BTN_PHOTOS_ADD_USB", "Add from USB Drive", "Copy photos from a USB drive"],
+        ["tworow", "BTN_PHOTOS_ADD_LS", "Receive via LocalSend", "Send photos wirelessly from your phone"],
+        ["separator", "LIB_SEP", ""],
         ["text", "LIB_EMPTY", "No photos added yet.", {"2": 0}],
         ["tworow", "LIB_SLOT_0", "", {"2": 0, "preview": true}],
         ["tworow", "LIB_SLOT_1", "", {"2": 0, "preview": true}],
@@ -102,24 +81,33 @@
         ["tworow", "LIB_SLOT_7", "", {"2": 0, "preview": true}],
         ["button", "BTN_LIB_PREV", "Previous Page", {"2": 0}],
         ["button", "BTN_LIB_NEXT", "Next Page", {"2": 0}],
-        ["separator", "LIB_SEP", ""],
         ["tworow", "BTN_LIB_REORDER", "Reorder Photos", "Change the order photos appear", {"2": 0}],
-        ["tworow", "BTN_LIB_ADD_USB", "Add from USB Drive", "Copy photos from a USB drive"],
-        ["tworow", "BTN_LIB_ADD_LS", "Receive via LocalSend", "Send photos wirelessly from your phone"],
-        ["tworow", "BTN_LIB_START", "Start Picture Frame", "Show active photos full-screen", {"2": 0}]
+        ["tworow", "BTN_PHOTOS_CLEAR_ALL", "Remove All Photos", "Delete all saved photos from Picture Frame", {"2": 0}]
+      ]
+    },
+    {
+      "name": "SETTINGS",
+      "kind": "menu",
+      "title": "Slideshow",
+      "parentState": "HOME",
+      "items": [
+        ["header", "SET_HDR", "Slideshow Settings"],
+        ["tworow", "BTN_SET_INTERVAL", "Slide Duration", "15 seconds"],
+        ["tworow", "BTN_SET_ORDER", "Startup & Playback Order", "Default Order"],
+        ["tworow", "BTN_SET_TRANSITION", "Transition", "Smooth Fade"]
       ]
     },
     {
       "name": "PHOTO_DETAIL",
       "kind": "listWithPreview",
       "title": "Photo",
-      "parentState": "MY_PHOTOS",
+      "parentState": "PHOTOS",
       "previewName": "DET_PREVIEW",
       "items": [
         ["header", "DET_HDR", "Photo"],
         ["text3", "DET_META", ""],
         ["tworow", "BTN_DET_SHOW", "Show in Slideshow", "On", {"preview": true}],
-        ["tworow", "BTN_DET_CROP", "Adjust Crop & Position", "Resize and position for wide display", {"preview": true}],
+        ["tworow", "BTN_DET_CROP", "Adjust View", "Resize and position for wide display", {"preview": true}],
         ["tworow", "BTN_DET_VIEW_NOW", "Show Full Screen Now", "Open this photo in Picture Frame", {"preview": true}],
         ["button", "BTN_DET_MOVE_UP", "Move Earlier", {"preview": true}],
         ["button", "BTN_DET_MOVE_DOWN", "Move Later", {"preview": true}],
@@ -131,7 +119,7 @@
       "name": "REORDER_PHOTOS",
       "kind": "listWithPreview",
       "title": "Reorder Photos",
-      "parentState": "MY_PHOTOS",
+      "parentState": "PHOTOS",
       "previewName": "REO_PREVIEW",
       "items": [
         ["header", "REO_HDR", "Reorder Photos"],
@@ -154,8 +142,8 @@
     {
       "name": "USB_BROWSER",
       "kind": "listWithPreview",
-      "title": "Copy from USB Drive",
-      "parentState": "WELCOME",
+      "title": "Add from USB Drive",
+      "parentState": "PHOTOS",
       "previewName": "USB_PREVIEW",
       "items": [
         ["header", "USB_HDR", "USB Drive"],
@@ -181,7 +169,7 @@
       "name": "LOCALSEND_RECEIVE",
       "kind": "menu",
       "title": "Receive via LocalSend",
-      "parentState": "WELCOME",
+      "parentState": "PHOTOS",
       "items": [
         ["header", "LS_HDR", "Receive Photos"],
         ["text3", "LS_STATUS", "Checking LocalSend service..."],
@@ -190,7 +178,7 @@
         ["tworow", "BTN_LS_INCOMING", "Incoming Transfer", "Tap to accept or decline", {"2": 0}],
         ["button", "BTN_LS_CANCEL", "Cancel Transfer", {"2": 0}],
         ["button", "BTN_LS_RECHECK", "Check Again", {"2": 0}],
-        ["tworow", "BTN_LS_PHOTOS", "Go to My Photos", "Review and frame your photos"]
+        ["tworow", "BTN_LS_DONE", "Back to Photos", "Review and frame your photos"]
       ]
     },
     {
@@ -209,7 +197,7 @@
       "parentState": "PHOTO_DETAIL",
       "previewName": "EDF_PREVIEW",
       "items": [
-        ["header", "EDF_HDR", "Adjust Crop & Position"],
+        ["header", "EDF_HDR", "Adjust View"],
         ["text", "EDF_INFO", "Zoom 100% · Center"],
         ["button", "BTN_EDF_ZOOM_IN", "Zoom In", {"preview": true}],
         ["button", "BTN_EDF_ZOOM_OUT", "Zoom Out", {"preview": true}],
@@ -227,7 +215,7 @@
       "name": "ABOUT",
       "kind": "menu",
       "title": "About",
-      "parentState": "SETTINGS",
+      "parentState": "HOME",
       "items": [
         ["scroll", "ABT_BODY", "Picture Frame"]
       ]
@@ -244,7 +232,7 @@
         ["popupbutton", "BTN_FM_NEXT", "Next Photo"],
         ["popupbutton", "BTN_FM_PAUSE", "Pause Slideshow"],
         ["popupbutton", "BTN_FM_CROP", "Adjust View"],
-        ["popupbutton", "BTN_FM_SETTINGS", "Settings"],
+        ["popupbutton", "BTN_FM_MENU", "Menu"],
         ["popupbutton", "BTN_FM_EXIT", "Exit Picture Frame"]
       ]
     },

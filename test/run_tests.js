@@ -698,12 +698,12 @@ test('FrameRenderer supports full-screen click-anywhere menu, 2-finger pinch, 1-
         r.handleFingerEvent('up', 1, 960, 360);
         assert.strictEqual(r.viewerMenuOpen, true);
 
-        // Tap Settings button on overlay dock
+        // Tap Menu button on overlay dock
         var vBtns = r.getViewerButtons().buttons;
-        var setBtn = vBtns.find(function (b) { return b.id === 'settings'; });
-        r.handleFingerEvent('down', 2, setBtn.x + 20, setBtn.y + 20);
-        r.handleFingerEvent('up', 2, setBtn.x + 20, setBtn.y + 20);
-        assert.strictEqual(actions[0], 'settings');
+        var menuBtn = vBtns.find(function (b) { return b.id === 'menu'; });
+        r.handleFingerEvent('down', 2, menuBtn.x + 20, menuBtn.y + 20);
+        r.handleFingerEvent('up', 2, menuBtn.x + 20, menuBtn.y + 20);
+        assert.strictEqual(actions[0], 'menu');
         assert.strictEqual(r.viewerMenuOpen, false);
 
         // Controller knob rotate while menu hidden steps next/prev
@@ -834,7 +834,7 @@ test('FrameRenderer uses strictly neutral monochrome palette, coalesces touch re
 
 /* ---------------- 7. End-to-End RHMI User Journey Tests ---------------- */
 
-test('full RHMI user journey: Welcome -> LocalSend notices -> USB & LocalSend import -> Reorder -> Crop -> Frame -> Direct re-launch', function () {
+test('full RHMI user journey: Home -> Photos (always visible) -> LocalSend notices -> USB & LocalSend import -> Reorder -> Crop -> Frame -> Direct re-launch', function () {
     // First ensure built uiDescription exists for hu_mock
     var buildRes = cp.spawnSync('python3', [path.join(REPO_ROOT, 'scripts', 'build_app.py'), '--omit-sdk', 'picture_frame'], {
         cwd: REPO_ROOT,
@@ -957,14 +957,21 @@ test('full RHMI user journey: Welcome -> LocalSend notices -> USB & LocalSend im
         });
 
         chain = Promise.resolve(ctrl.init()).then(function () {
-            // 1. First launch with empty album maps entry state to WELCOME
-            assert.strictEqual(hu.entryState, 'WELCOME');
-            return hu.ui.open('WELCOME');
+            // 1. First launch with empty album maps entry state to HOME; Photos is ALWAYS visible
+            assert.strictEqual(hu.entryState, 'HOME');
+            return hu.ui.open('HOME');
         }).then(function () {
-            assert.strictEqual(getCompVisible(hu, 'BTN_WLC_START'), 0);
+            assert.strictEqual(getCompVisible(hu, 'BTN_HOME_START'), 0);
+            assert.strictEqual(getCompVisible(hu, 'BTN_HOME_PHOTOS'), 1, 'Photos must always be visible on HOME even with 0 photos');
+
+            // Navigate into Photos (single place for USB & LocalSend import)
+            return clickComp(hu, 'BTN_HOME_PHOTOS');
+        }).then(function () {
+            assert.strictEqual(hu.ui.isVisible('PHOTOS'), true);
+            assert.strictEqual(getCompVisible(hu, 'LIB_EMPTY'), 1);
 
             // 2. Tap Receive via LocalSend while not installed -> NOTICE_POPUP with chyiz/mgu-apps
-            return clickComp(hu, 'BTN_WLC_LOCALSEND');
+            return clickComp(hu, 'BTN_PHOTOS_ADD_LS');
         }).then(function () {
             assert.strictEqual(hu.ui.isVisible('NOTICE_POPUP'), true);
             assert(getCompText(hu, 'NTC_BODY').indexOf('chyiz/mgu-apps') >= 0);
@@ -972,7 +979,7 @@ test('full RHMI user journey: Welcome -> LocalSend notices -> USB & LocalSend im
         }).then(function () {
             // 3. Upgrade required notice when LocalSend < 0.2.3
             probeMode = 'upgrade_required';
-            return clickComp(hu, 'BTN_WLC_LOCALSEND');
+            return clickComp(hu, 'BTN_PHOTOS_ADD_LS');
         }).then(function () {
             assert.strictEqual(hu.ui.isVisible('NOTICE_POPUP'), true);
             assert(getCompText(hu, 'NTC_TITLE').indexOf('Update') >= 0);
@@ -980,7 +987,7 @@ test('full RHMI user journey: Welcome -> LocalSend notices -> USB & LocalSend im
             return clickComp(hu, 'BTN_NTC_OK');
         }).then(function () {
             // 4. Import 2 photos from USB drive
-            return clickComp(hu, 'BTN_WLC_USB');
+            return clickComp(hu, 'BTN_PHOTOS_ADD_USB');
         }).then(function () {
             assert.strictEqual(hu.ui.isVisible('USB_BROWSER'), true);
             return clickComp(hu, 'BTN_USB_IMPORT_ALL');
@@ -988,12 +995,14 @@ test('full RHMI user journey: Welcome -> LocalSend notices -> USB & LocalSend im
             assert.strictEqual(album.listPhotos().length, 2);
             return clickComp(hu, 'BTN_NTC_OK');
         }).then(function () {
-            // 5. Now LocalSend is v0.2.3+ -> open Receive via LocalSend and receive a 3rd photo
+            // 5. Now LocalSend is v0.2.3+ -> open Receive via LocalSend from Photos and receive a 3rd photo
             probeMode = 'ready';
-            return hu.ui.open('WELCOME');
+            return hu.ui.open('HOME');
         }).then(function () {
-            assert.strictEqual(getCompVisible(hu, 'BTN_WLC_START'), 1);
-            return clickComp(hu, 'BTN_WLC_LOCALSEND');
+            assert.strictEqual(getCompVisible(hu, 'BTN_HOME_START'), 1);
+            return clickComp(hu, 'BTN_HOME_PHOTOS');
+        }).then(function () {
+            return clickComp(hu, 'BTN_PHOTOS_ADD_LS');
         }).then(function () {
             assert.strictEqual(hu.ui.isVisible('LOCALSEND_RECEIVE'), true);
             assert(fakeReceiver && fakeReceiver.active);
@@ -1039,7 +1048,7 @@ test('full RHMI user journey: Welcome -> LocalSend notices -> USB & LocalSend im
             assert.strictEqual(ctrl.getOrderMode(), 'random_start_ordered');
 
             // 7. Reorder 3rd photo to 1st via REORDER_PHOTOS
-            return clickComp(hu, 'BTN_SET_PHOTOS');
+            return ctrl.openPhotos();
         }).then(function () {
             return clickComp(hu, 'BTN_LIB_REORDER');
         }).then(function () {
@@ -1117,7 +1126,22 @@ test('full RHMI user journey: Welcome -> LocalSend notices -> USB & LocalSend im
 
 /* ---------------- 8. BMW iDrive 7 RHMI ParentState & Stack Regression Test ---------------- */
 
-test('ID7 ParentState graph and applicationStackChanged never bounce submenus back to WELCOME or hijack SETTINGS/EDITOR', function () {
+test('ID7 ParentState graph, consistent non-duplicated menu organization, and applicationStackChanged stability', function () {
+    var appSpec = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
+    var usbButtons = [];
+    var lsButtons = [];
+    (appSpec.screens || []).forEach(function (scr) {
+        assert.notStrictEqual(scr.title, 'My Photos', 'screen title must not be "My Photos"');
+        (scr.items || []).forEach(function (it) {
+            var lbl = String(it[2] || '');
+            assert(lbl.indexOf('My Photos') < 0, 'no menu item may use "My Photos": ' + scr.name + '/' + it[1]);
+            if (it[0] === 'tworow' && /USB Drive/i.test(lbl)) usbButtons.push(scr.name + '/' + it[1]);
+            if (it[0] === 'tworow' && /Receive via LocalSend/i.test(lbl)) lsButtons.push(scr.name + '/' + it[1]);
+        });
+    });
+    assert.deepStrictEqual(usbButtons, ['PHOTOS/BTN_PHOTOS_ADD_USB'], 'Add from USB Drive must live only under PHOTOS');
+    assert.deepStrictEqual(lsButtons, ['PHOTOS/BTN_PHOTOS_ADD_LS'], 'Receive via LocalSend must live only under PHOTOS');
+
     var stageDir = path.join(REPO_ROOT, 'dist', 'picture_frame');
     var uiDescPath = path.join(stageDir, 'source', 'rhmiData', 'uiDescriptions', 'ID7', 'uiDescription.json');
     var uiDesc = JSON.parse(fs.readFileSync(uiDescPath, 'utf8'));
@@ -1133,17 +1157,21 @@ test('ID7 ParentState graph and applicationStackChanged never bounce submenus ba
         }
     });
 
-    // 1. Verify ParentState graph invariants: WELCOME, FRAME, EDITOR are independent roots;
-    //    every menu item reachable from WELCOME is a direct 1-hop child of WELCOME;
+    // 1. Verify ParentState graph invariants: HOME, FRAME, EDITOR are independent roots;
+    //    strict 1-hop hierarchy (HOME -> PHOTOS -> USB/LocalSend/Detail/Reorder, HOME -> SETTINGS/ABOUT);
     //    and NO screen's ParentState chain ever passes through FRAME.
-    assert.strictEqual(byName.WELCOME.id, 1, 'WELCOME must be screens[0] (default entry root)');
-    assert.strictEqual(byName.WELCOME.parent, null, 'WELCOME must have no ParentState');
+    assert.strictEqual(byName.HOME.id, 1, 'HOME must be screens[0] (default entry root)');
+    assert.strictEqual(byName.HOME.parent, null, 'HOME must have no ParentState');
     assert.strictEqual(byName.FRAME.parent, null, 'FRAME must have no ParentState');
     assert.strictEqual(byName.EDITOR.parent, null, 'EDITOR must have no ParentState');
-    assert.strictEqual(byName.SETTINGS.parent, byName.WELCOME.id, 'SETTINGS must be direct child of WELCOME');
-    assert.strictEqual(byName.MY_PHOTOS.parent, byName.WELCOME.id, 'MY_PHOTOS must be direct child of WELCOME');
-    assert.strictEqual(byName.USB_BROWSER.parent, byName.WELCOME.id, 'USB_BROWSER must be direct child of WELCOME');
-    assert.strictEqual(byName.LOCALSEND_RECEIVE.parent, byName.WELCOME.id, 'LOCALSEND_RECEIVE must be direct child of WELCOME');
+    assert.strictEqual(byName.PHOTOS.parent, byName.HOME.id, 'PHOTOS must be direct child of HOME');
+    assert.strictEqual(byName.SETTINGS.parent, byName.HOME.id, 'SETTINGS must be direct child of HOME');
+    assert.strictEqual(byName.ABOUT.parent, byName.HOME.id, 'ABOUT must be direct child of HOME');
+    assert.strictEqual(byName.USB_BROWSER.parent, byName.PHOTOS.id, 'USB_BROWSER must be direct child of PHOTOS');
+    assert.strictEqual(byName.LOCALSEND_RECEIVE.parent, byName.PHOTOS.id, 'LOCALSEND_RECEIVE must be direct child of PHOTOS');
+    assert.strictEqual(byName.PHOTO_DETAIL.parent, byName.PHOTOS.id, 'PHOTO_DETAIL must be direct child of PHOTOS');
+    assert.strictEqual(byName.REORDER_PHOTOS.parent, byName.PHOTOS.id, 'REORDER_PHOTOS must be direct child of PHOTOS');
+    assert.strictEqual(byName.EDITOR_FALLBACK.parent, byName.PHOTO_DETAIL.id, 'EDITOR_FALLBACK must be direct child of PHOTO_DETAIL');
     Object.keys(byName).forEach(function (name) {
         var cur = byName[name].parent;
         var hops = 0;
@@ -1222,65 +1250,65 @@ test('ID7 ParentState graph and applicationStackChanged never bounce submenus ba
     });
 
     return Promise.resolve(ctrl.init()).then(function () {
-        // Empty album: user enters USB_BROWSER, LOCALSEND_RECEIVE, SETTINGS -> NEVER bounces back to WELCOME!
-        emitRealId7Stack(['WELCOME']);
+        // Empty album: user enters PHOTOS -> USB_BROWSER / LOCALSEND_RECEIVE -> NEVER bounces back to HOME!
+        emitRealId7Stack(['HOME']);
         return new Promise(function (res) { setTimeout(res, 10); });
     }).then(function () {
         openedLog.length = 0;
         return ctrl.openUsbBrowser().then(function () {
-            emitRealId7Stack(['WELCOME', 'SETTINGS', 'USB_BROWSER']);
+            emitRealId7Stack(['HOME', 'PHOTOS', 'USB_BROWSER']);
             return new Promise(function (res) { setTimeout(res, 10); });
         });
     }).then(function () {
-        assert.strictEqual(openedLog.indexOf('WELCOME'), -1, 'opening USB_BROWSER must not bounce back to WELCOME');
+        assert.strictEqual(openedLog.indexOf('HOME'), -1, 'opening USB_BROWSER must not bounce back to HOME');
 
         openedLog.length = 0;
         return ctrl.openLocalSend().then(function () {
-            emitRealId7Stack(['WELCOME', 'SETTINGS', 'LOCALSEND_RECEIVE']);
+            emitRealId7Stack(['HOME', 'PHOTOS', 'LOCALSEND_RECEIVE']);
             return new Promise(function (res) { setTimeout(res, 10); });
         });
     }).then(function () {
-        assert.strictEqual(openedLog.indexOf('WELCOME'), -1, 'opening LOCALSEND_RECEIVE must not bounce back to WELCOME');
+        assert.strictEqual(openedLog.indexOf('HOME'), -1, 'opening LOCALSEND_RECEIVE must not bounce back to HOME');
         assert.strictEqual(receiverActive, true, 'LocalSend receiving must stay active on LOCALSEND_RECEIVE');
 
-        // Even if stale FRAME sits underneath USB_BROWSER in ROOT_APP, must NOT redirect to WELCOME
+        // Even if stale FRAME sits underneath USB_BROWSER in ROOT_APP, must NOT redirect to HOME
         openedLog.length = 0;
-        emitRealId7Stack(['FRAME', 'SETTINGS', 'USB_BROWSER']);
+        emitRealId7Stack(['FRAME', 'PHOTOS', 'USB_BROWSER']);
         return new Promise(function (res) { setTimeout(res, 10); });
     }).then(function () {
-        assert.strictEqual(openedLog.indexOf('WELCOME'), -1, 'non-top FRAME in stack must not redirect to WELCOME');
+        assert.strictEqual(openedLog.indexOf('HOME'), -1, 'non-top FRAME in stack must not redirect to HOME');
 
-        // Now add a photo -> open FRAME with WELCOME still kept underneath by HMI ([WELCOME, FRAME])
+        // Now add a photo -> open FRAME with HOME still kept underneath by HMI ([HOME, FRAME])
         var pPath = path.join(usbDir, 'p1.png');
         fs.writeFileSync(pPath, makeTestPng(320, 240, function () { return [180, 120, 60, 255]; }));
         var added = album.importFromFile(pPath, { source: 'usb' });
         album.setSetupComplete(true);
 
-        emitRealId7Stack(['WELCOME', 'FRAME']);
+        emitRealId7Stack(['HOME', 'FRAME']);
         return new Promise(function (res) { setTimeout(res, 15); }).then(function () {
-            assert.strictEqual(renderer.mode, 'viewer', 'FRAME on top of WELCOME must present full-screen GPU photo');
+            assert.strictEqual(renderer.mode, 'viewer', 'FRAME on top of HOME must present full-screen GPU photo');
             assert.strictEqual(renderer.shown, true);
 
-            // Open SETTINGS while FRAME stays underneath -> focus pulse on FRAME must NOT re-show GPU!
+            // Open HOME while FRAME stays underneath -> focus pulse on FRAME must NOT re-show GPU!
             focusState.FRAME = false;
-            emitRealId7Stack(['FRAME', 'WELCOME', 'SETTINGS']);
+            emitRealId7Stack(['FRAME', 'HOME']);
             return new Promise(function (res) { setTimeout(res, 15); });
         }).then(function () {
-            assert.strictEqual(renderer.shown, false, 'GPU viewer must stay hidden while SETTINGS is on top of FRAME');
+            assert.strictEqual(renderer.shown, false, 'GPU viewer must stay hidden while HOME is on top of FRAME');
 
             // Return to FRAME, then open EDITOR over FRAME -> GPU enters editor mode and stays in editor mode
-            emitRealId7Stack(['WELCOME', 'FRAME']);
+            emitRealId7Stack(['HOME', 'FRAME']);
             return new Promise(function (res) { setTimeout(res, 15); }).then(function () {
                 assert.strictEqual(renderer.mode, 'viewer');
                 assert.strictEqual(renderer.shown, true);
                 return ctrl.openCropEditor(added.id, 'FRAME');
             }).then(function () {
                 // Simulate premature stack/focus pulse BEFORE EDITOR reaches top of ROOT_APP
-                emitRealId7Stack(['WELCOME', 'FRAME']);
+                emitRealId7Stack(['HOME', 'FRAME']);
                 return new Promise(function (res) { setTimeout(res, 10); });
             }).then(function () {
                 // Now BMW puts EDITOR on top -> GPU enters editor mode cleanly
-                emitRealId7Stack(['WELCOME', 'FRAME', 'EDITOR']);
+                emitRealId7Stack(['HOME', 'FRAME', 'EDITOR']);
                 return new Promise(function (res) { setTimeout(res, 15); });
             }).then(function () {
                 assert.strictEqual(renderer.mode, 'editor', 'EDITOR over FRAME must stay in editor mode');
@@ -1306,7 +1334,7 @@ test('ID7 ParentState graph and applicationStackChanged never bounce submenus ba
             }).then(function () {
                 // Close EDITOR -> returns cleanly to FRAME viewer mode
                 return ctrl.onGpuEditorCancel().then(function () {
-                    emitRealId7Stack(['WELCOME', 'FRAME']);
+                    emitRealId7Stack(['HOME', 'FRAME']);
                     return new Promise(function (res) { setTimeout(res, 15); });
                 });
             }).then(function () {
@@ -1338,7 +1366,7 @@ test('staged app.js boots cleanly via hu_mock, watches FrontCCU & VehicleConditi
     hu.start();
 
     return new Promise(function (res) { setTimeout(res, 40); }).then(function () {
-        assert.strictEqual(hu.entryState, 'WELCOME', 'empty album boots with WELCOME entry state');
+        assert.strictEqual(hu.entryState, 'HOME', 'empty album boots with HOME entry state');
         assert.strictEqual(hu.ctx.signals.watching('de.bmw.infotainment.controlelements.FrontCCU'), 1);
         assert.strictEqual(hu.ctx.signals.watching('de.bmw.infrastructure.VehicleCondition'), 1);
         // Feed sleep condition and rotary tick without throwing

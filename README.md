@@ -16,7 +16,7 @@ A full-screen digital picture frame app for BMW iDrive 7. Set up your favorite f
 - **Custom slideshow duration & startup order:**
   - Set slide duration (`Off / Manual`, `5s`, `10s`, `15s`, `30s`, `1 min`, `2 min`, `5 min`) and smooth fade or instant transitions.
   - Choose how your album starts and cycles: **Default Order**, **Random Start & Shuffle**, or **Random Start, Then Ordered**.
-- **Full-screen Picture Frame mode:** Photos fill the entire iDrive interface edge-to-edge. Tap anywhere on the photo (or press the iDrive controller) to bring up the menu for Previous, Pause/Play, Next, Adjust View, Settings, or Exit.
+- **Full-screen Picture Frame mode:** Photos fill the entire iDrive interface edge-to-edge. Tap anywhere on the photo (or press the iDrive controller) to bring up the menu for Previous, Pause/Play, Next, Adjust View, Menu, or Exit.
 
 ## Supported Photo Formats
 

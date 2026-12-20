@@ -3,13 +3,11 @@
  * ui_controller.js - End-to-end BMW iDrive 7 RHMI & full-screen GPU controller for Picture Frame.
  *
  * Orchestrates:
- *   - First-run WELCOME screen & automatic FRAME entry-state switching for BMW shortcuts/bookmarks
- *   - USB photo folder browser with multi-select, one-tap folder import, and live right-hand preview
- *   - Optional LocalSend service probe (v0.2.3+ check + chyiz/mgu-apps install/upgrade guidance)
- *     and scoped per-app photo receive with modal Accept/Decline & automatic import
- *   - My Photos library with live cropped previews, enable/disable toggle, Photo Detail, & Reorder
+ *   - Unified HOME screen & automatic FRAME entry-state switching for BMW shortcuts/bookmarks
+ *   - Always-visible Photos screen (USB & optional LocalSend import, live cropped previews,
+ *     enable/disable toggle, Photo Detail, Reorder, & Remove All)
  *   - Full-screen 1920x720 GPU Picture Frame Mode (click anywhere for overlay menu) + RHMI fallback
- *   - Full-screen GPU Crop & Position Editor (multi-touch + HUD + iDrive controller) + RHMI fallback
+ *   - Full-screen GPU Adjust View Editor (multi-touch + HUD + iDrive controller) + RHMI fallback
  *   - Slideshow Settings (duration, startup/playback order, transition) & clean Exit App
  *
  * Strict Node 8.16.2 (ES2017): no optional chaining, no ??, no object spread.
@@ -30,7 +28,7 @@ var PREVIEW_W = 520;
 var PREVIEW_H = 195;
 
 var APP_SCREENS = [
-    'WELCOME', 'FRAME', 'SETTINGS', 'MY_PHOTOS', 'PHOTO_DETAIL', 'REORDER_PHOTOS',
+    'HOME', 'FRAME', 'PHOTOS', 'SETTINGS', 'PHOTO_DETAIL', 'REORDER_PHOTOS',
     'USB_BROWSER', 'LOCALSEND_RECEIVE', 'EDITOR', 'EDITOR_FALLBACK', 'ABOUT',
     'FRAME_MENU', 'INCOMING_POPUP', 'INTERVAL_POPUP', 'ORDER_POPUP', 'CONFIRM_POPUP', 'NOTICE_POPUP'
 ];
@@ -172,26 +170,19 @@ PictureFrameController.prototype.init = function () {
     this._cleanupTempDir();
     this._cleanupInboxDir();
 
-    // Welcome screen
-    ui.onClick('BTN_WLC_USB', function () { return self.openUsbBrowser(); });
-    ui.onClick('BTN_WLC_LOCALSEND', function () { return self.openLocalSend(); });
-    ui.onClick('BTN_WLC_PHOTOS', function () { return self.openMyPhotos(); });
-    ui.onClick('BTN_WLC_SETTINGS', function () { return self.openSettings(); });
-    ui.onClick('BTN_WLC_START', function () { return self.completeSetupAndStartFrame(); });
+    // Home screen (single consistent top-level menu)
+    ui.onClick('BTN_HOME_START', function () { return self.startOrResumeFrame(); });
+    ui.onClick('BTN_HOME_PHOTOS', function () { return self.openPhotos(); });
+    ui.onClick('BTN_HOME_SLIDESHOW', function () { return self.openSettings(); });
+    ui.onClick('BTN_HOME_ABOUT', function () { return self.openAbout(); });
+    ui.onClick('BTN_HOME_EXIT', function () { return self.exitApp(); });
 
-    // Settings screen
-    ui.onClick('BTN_SET_RESUME', function () { return self.resumeOrStartFrame(); });
-    ui.onClick('BTN_SET_PHOTOS', function () { return self.openMyPhotos(); });
-    ui.onClick('BTN_SET_ADD_USB', function () { return self.openUsbBrowser(); });
-    ui.onClick('BTN_SET_ADD_LS', function () { return self.openLocalSend(); });
+    // Slideshow Settings screen
     ui.onClick('BTN_SET_INTERVAL', function () { return ui.open('INTERVAL_POPUP'); });
     ui.onClick('BTN_SET_ORDER', function () { return ui.open('ORDER_POPUP'); });
     ui.onClick('BTN_SET_TRANSITION', function () { return self.onToggleTransition(); });
-    ui.onClick('BTN_SET_CLEAR_ALL', function () { return self.promptClearAll(); });
-    ui.onClick('BTN_SET_ABOUT', function () { return self.openAbout(); });
-    ui.onClick('BTN_SET_EXIT', function () { return self.exitApp(); });
 
-    // My Photos library
+    // Photos library (single place for adding, browsing, reordering, and clearing photos)
     for (var li = 0; li < PAGE_SIZE; li++) {
         (function (slotIdx) {
             ui.onClick('LIB_SLOT_' + slotIdx, function () { return self.onLibrarySlotClick(slotIdx); });
@@ -206,16 +197,16 @@ PictureFrameController.prototype.init = function () {
         })(li);
     }
     ui.onClick('BTN_LIB_PREV', function () {
-        if (self.libPage > 0) { self.libPage--; self.renderMyPhotos(); }
+        if (self.libPage > 0) { self.libPage--; self.renderPhotos(); }
     });
     ui.onClick('BTN_LIB_NEXT', function () {
         var maxP = Math.max(0, Math.ceil(self.album.listPhotos().length / PAGE_SIZE) - 1);
-        if (self.libPage < maxP) { self.libPage++; self.renderMyPhotos(); }
+        if (self.libPage < maxP) { self.libPage++; self.renderPhotos(); }
     });
     ui.onClick('BTN_LIB_REORDER', function () { return self.openReorder(); });
-    ui.onClick('BTN_LIB_ADD_USB', function () { return self.openUsbBrowser(); });
-    ui.onClick('BTN_LIB_ADD_LS', function () { return self.openLocalSend(); });
-    ui.onClick('BTN_LIB_START', function () { return self.completeSetupAndStartFrame(); });
+    ui.onClick('BTN_PHOTOS_ADD_USB', function () { return self.openUsbBrowser(); });
+    ui.onClick('BTN_PHOTOS_ADD_LS', function () { return self.openLocalSend(); });
+    ui.onClick('BTN_PHOTOS_CLEAR_ALL', function () { return self.promptClearAll(); });
 
     // Photo Detail
     ui.onClick('BTN_DET_SHOW', function () { return self.onToggleDetailEnabled(); });
@@ -286,7 +277,7 @@ PictureFrameController.prototype.init = function () {
     ui.onClick('BTN_LS_INCOMING', function () { return self.openIncomingPopup(); });
     ui.onClick('BTN_LS_CANCEL', function () { return self.onLocalSendCancel(); });
     ui.onClick('BTN_LS_RECHECK', function () { return self.recheckLocalSend(); });
-    ui.onClick('BTN_LS_PHOTOS', function () { return self.openMyPhotos(); });
+    ui.onClick('BTN_LS_DONE', function () { return ui.close('LOCALSEND_RECEIVE'); });
 
     // Software fallback Crop Editor
     ui.onClick('BTN_EDF_ZOOM_IN', function () { return self.onFallbackEditorZoom(1.15); });
@@ -317,8 +308,9 @@ PictureFrameController.prototype.init = function () {
             if (cur) return self.openCropEditor(cur.id, 'FRAME');
         });
     });
-    ui.onClick('BTN_FM_SETTINGS', function () {
-        return ui.close('FRAME_MENU').then(function () { return self.openSettings(); });
+    ui.onClick('BTN_FM_MENU', function () {
+        self._framePreserveSequence = true;
+        return ui.close('FRAME_MENU').then(function () { return self.openHome(); });
     });
     ui.onClick('BTN_FM_EXIT', function () {
         return ui.close('FRAME_MENU').then(function () { return self.exitApp(); });
@@ -333,6 +325,7 @@ PictureFrameController.prototype.init = function () {
         ui.onClick('BTN_INT_' + sec, function () {
             if (self.settings) self.settings.set('cycleSec', sec, 'user');
             self.renderSettings();
+            self.renderHome();
             return ui.close('INTERVAL_POPUP');
         });
     });
@@ -391,10 +384,11 @@ PictureFrameController.prototype.init = function () {
         });
     }
 
-    this.renderWelcome();
+    this.renderHome();
+    this.renderPhotos();
     this.renderSettings();
 
-    // Sync initial entry state (FRAME if already configured, WELCOME on first launch)
+    // Sync initial entry state (FRAME if already configured, HOME on first launch)
     var entryPromise = this.syncEntryState();
     // Probe optional LocalSend availability in background
     this.refreshLocalSendProbe(true);
@@ -402,7 +396,7 @@ PictureFrameController.prototype.init = function () {
 };
 
 PictureFrameController.prototype.syncEntryState = function () {
-    var target = this.album.isSetupComplete() ? 'FRAME' : 'WELCOME';
+    var target = this.album.isSetupComplete() ? 'FRAME' : 'HOME';
     if (this.ui && typeof this.ui.setEntryState === 'function') {
         return Promise.resolve(this.ui.setEntryState(target)).catch(function () {});
     }
@@ -537,14 +531,13 @@ PictureFrameController.prototype._onScreenVisible = function (name, visible) {
         this._screenStack.push(name);
     }
 
-    if (name === 'WELCOME' && visible) {
-        this.renderWelcome();
-        this.refreshLocalSendProbe(false);
+    if (name === 'HOME' && visible) {
+        this.renderHome();
     } else if (name === 'SETTINGS' && visible) {
         this.renderSettings();
+    } else if (name === 'PHOTOS' && visible) {
+        this.renderPhotos();
         this.refreshLocalSendProbe(false);
-    } else if (name === 'MY_PHOTOS' && visible) {
-        this.renderMyPhotos();
     } else if (name === 'PHOTO_DETAIL' && visible) {
         this.renderPhotoDetail();
     } else if (name === 'REORDER_PHOTOS' && visible) {
@@ -602,10 +595,17 @@ PictureFrameController.prototype._closeNonFrameScreens = function () {
     }));
 };
 
+PictureFrameController.prototype.startOrResumeFrame = function () {
+    if (this._framePreserveSequence && this.slideshow.current()) {
+        return this.resumeOrStartFrame();
+    }
+    return this.completeSetupAndStartFrame();
+};
+
 PictureFrameController.prototype.completeSetupAndStartFrame = function () {
     var active = this.album.listEnabledPhotos();
     if (!active.length) {
-        return this.showNotice('No Active Photos', 'Add at least one photo and make sure it is turned on in My Photos.');
+        return this.showNotice('No Active Photos', 'Add at least one photo and turn it on under Photos.');
     }
     var self = this;
     this.album.setSetupComplete(true);
@@ -663,8 +663,8 @@ PictureFrameController.prototype._enterFrameScreen = function () {
     if (!enabled.length) {
         this.album.setSetupComplete(false);
         this.syncEntryState();
-        this.renderWelcome();
-        this.ui.open('WELCOME');
+        this.renderHome();
+        this.ui.open('HOME');
         return;
     }
 
@@ -804,11 +804,11 @@ PictureFrameController.prototype.onRendererAction = function (actionId) {
         }
         return;
     }
-    if (actionId === 'settings') {
+    if (actionId === 'menu' || actionId === 'settings') {
         this._framePreserveSequence = true;
         this.slideshow.stopTimer();
         if (this.renderer) this.renderer.hide();
-        this.openSettings();
+        this.openHome();
         return;
     }
     if (actionId === 'exit') {
@@ -951,7 +951,7 @@ PictureFrameController.prototype.exitApp = function () {
     });
 };
 
-/* ---------------- Welcome & Settings Screens ---------------- */
+/* ---------------- Home & Slideshow Settings Screens ---------------- */
 
 PictureFrameController.prototype._localSendSubtitle = function () {
     if (!this.lsProbe) return 'Send photos wirelessly from your phone';
@@ -962,31 +962,56 @@ PictureFrameController.prototype._localSendSubtitle = function () {
     return 'Not installed · Install from ' + lsBridge.STORE_REPO;
 };
 
-PictureFrameController.prototype.renderWelcome = function () {
+PictureFrameController.prototype.openHome = function () {
+    if (this.renderer) this.renderer.hide();
+    var self = this;
+    return this.renderHome().then(function () {
+        return self.ui.open('HOME');
+    });
+};
+
+PictureFrameController.prototype.renderHome = function () {
     var stats = this.album.getStats();
     var hasPhotos = stats.totalCount > 0;
     var hasActive = stats.enabledCount > 0;
-    var countText = stats.totalCount === 1
-        ? '1 photo added (' + stats.enabledCount + ' active)'
-        : (stats.totalCount + ' photos added (' + stats.enabledCount + ' active)');
+    var transLabel = this.getTransition() === 'fade' ? 'Smooth Fade' : 'Instant';
+    var slideshowSummary = slideshowMod.formatInterval(this.getCycleSec()) + ' · ' +
+        slideshowMod.formatOrderMode(this.getOrderMode()) + ' · ' + transLabel;
+
+    var hdr = hasPhotos ? 'Picture Frame' : 'Welcome to Picture Frame';
+    var sub = hasPhotos
+        ? (stats.enabledCount + ' of ' + stats.totalCount + (stats.totalCount === 1 ? ' photo' : ' photos') +
+            ' shown · ' + slideshowMod.formatInterval(this.getCycleSec()) + ' · ' +
+            slideshowMod.formatOrderMode(this.getOrderMode()))
+        : 'Add photos in Photos to display them full-screen on your iDrive display.';
+
+    var photosSub = hasPhotos
+        ? (stats.totalCount + (stats.totalCount === 1 ? ' photo' : ' photos') +
+            ' (' + stats.enabledCount + ' shown) · Add, reorder & frame')
+        : 'No photos yet · Add from USB or LocalSend';
+
+    var startTitle = this.album.isSetupComplete() ? 'View Picture Frame' : 'Start Picture Frame';
 
     return Promise.all([
-        this.ui.visible('WLC_COUNT', hasPhotos),
-        this.ui.text('WLC_COUNT', countText),
-        this.ui.cells('BTN_WLC_LOCALSEND', 0, {
-            Text1stRow: 'Receive via LocalSend',
-            Text2ndRow: this._localSendSubtitle()
+        this.ui.text('HOME_HDR', hdr),
+        this.ui.text('HOME_SUB', sub),
+        this.ui.visible('BTN_HOME_START', hasActive),
+        this.ui.cells('BTN_HOME_START', 0, {
+            Text1stRow: startTitle,
+            Text2ndRow: 'Show your photos full-screen'
         }),
-        this.ui.visible('BTN_WLC_PHOTOS', hasPhotos),
-        this.ui.cells('BTN_WLC_PHOTOS', 0, {
-            Text1stRow: 'My Photos (' + stats.totalCount + ')',
-            Text2ndRow: 'Choose, reorder, and frame your photos'
+        this.ui.cells('BTN_HOME_PHOTOS', 0, {
+            Text1stRow: 'Photos',
+            Text2ndRow: photosSub
         }),
-        this.ui.cells('BTN_WLC_SETTINGS', 0, {
-            Text1stRow: 'Slideshow Settings',
-            Text2ndRow: slideshowMod.formatInterval(this.getCycleSec()) + ' · ' + slideshowMod.formatOrderMode(this.getOrderMode())
+        this.ui.cells('BTN_HOME_SLIDESHOW', 0, {
+            Text1stRow: 'Slideshow',
+            Text2ndRow: slideshowSummary
         }),
-        this.ui.visible('BTN_WLC_START', hasActive)
+        this.ui.cells('BTN_HOME_ABOUT', 0, {
+            Text1stRow: 'About',
+            Text2ndRow: 'Picture Frame v' + this.version
+        })
     ]);
 };
 
@@ -999,24 +1024,9 @@ PictureFrameController.prototype.openSettings = function () {
 };
 
 PictureFrameController.prototype.renderSettings = function () {
-    var stats = this.album.getStats();
-    var hasActive = stats.enabledCount > 0;
-    var photoSummary = stats.totalCount === 0
-        ? 'No photos yet'
-        : (stats.totalCount + (stats.totalCount === 1 ? ' photo' : ' photos') + ' (' + stats.enabledCount + ' active)');
-    var storageSummary = stats.totalCount + (stats.totalCount === 1 ? ' photo' : ' photos') + ' · ' + formatBytes(stats.totalBytes);
     var transLabel = this.getTransition() === 'fade' ? 'Smooth Fade' : 'Instant';
 
     return Promise.all([
-        this.ui.visible('BTN_SET_RESUME', hasActive),
-        this.ui.cells('BTN_SET_PHOTOS', 0, {
-            Text1stRow: 'My Photos',
-            Text2ndRow: photoSummary
-        }),
-        this.ui.cells('BTN_SET_ADD_LS', 0, {
-            Text1stRow: 'Receive via LocalSend',
-            Text2ndRow: this._localSendSubtitle()
-        }),
         this.ui.cells('BTN_SET_INTERVAL', 0, {
             Text1stRow: 'Slide Duration',
             Text2ndRow: slideshowMod.formatInterval(this.getCycleSec())
@@ -1028,15 +1038,6 @@ PictureFrameController.prototype.renderSettings = function () {
         this.ui.cells('BTN_SET_TRANSITION', 0, {
             Text1stRow: 'Transition',
             Text2ndRow: transLabel
-        }),
-        this.ui.cells('SET_STORAGE', 0, {
-            Text1stRow: 'Saved Photos',
-            Text2ndRow: storageSummary
-        }),
-        this.ui.visible('BTN_SET_CLEAR_ALL', stats.totalCount > 0),
-        this.ui.cells('BTN_SET_ABOUT', 0, {
-            Text1stRow: 'About',
-            Text2ndRow: 'Picture Frame v' + this.version
         })
     ]);
 };
@@ -1046,14 +1047,14 @@ PictureFrameController.prototype.onSelectOrder = function (mode) {
         this.settings.set('orderMode', slideshowMod.normalizeOrderMode(mode), 'user');
     }
     this.renderSettings();
-    this.renderWelcome();
+    this.renderHome();
     return this.ui.close('ORDER_POPUP');
 };
 
 PictureFrameController.prototype.onToggleTransition = function () {
     var next = this.getTransition() === 'fade' ? 'none' : 'fade';
     if (this.settings) this.settings.set('transition', next, 'user');
-    return this.renderSettings();
+    return Promise.all([this.renderSettings(), this.renderHome()]);
 };
 
 PictureFrameController.prototype.openAbout = function () {
@@ -1076,17 +1077,17 @@ PictureFrameController.prototype.openAbout = function () {
     });
 };
 
-/* ---------------- My Photos Library & Photo Detail ---------------- */
+/* ---------------- Photos Library & Photo Detail ---------------- */
 
-PictureFrameController.prototype.openMyPhotos = function () {
+PictureFrameController.prototype.openPhotos = function () {
     this.libPage = 0;
     var self = this;
-    return this.renderMyPhotos().then(function () {
-        return self.ui.open('MY_PHOTOS');
+    return this.renderPhotos().then(function () {
+        return self.ui.open('PHOTOS');
     });
 };
 
-PictureFrameController.prototype.renderMyPhotos = function () {
+PictureFrameController.prototype.renderPhotos = function () {
     var photos = this.album.listPhotos();
     var stats = this.album.getStats();
     var totalPages = Math.max(1, Math.ceil(photos.length / PAGE_SIZE));
@@ -1094,20 +1095,20 @@ PictureFrameController.prototype.renderMyPhotos = function () {
     var start = this.libPage * PAGE_SIZE;
 
     var hdr = photos.length > 0
-        ? ('My Photos (' + stats.enabledCount + ' of ' + stats.totalCount + ' shown)')
-        : 'My Photos';
+        ? ('Photos (' + stats.enabledCount + ' of ' + stats.totalCount + ' shown · ' + formatBytes(stats.totalBytes) + ')')
+        : 'Photos';
 
     var tasks = [
         this.ui.text('LIB_HDR', hdr),
+        this.ui.cells('BTN_PHOTOS_ADD_LS', 0, {
+            Text1stRow: 'Receive via LocalSend',
+            Text2ndRow: this._localSendSubtitle()
+        }),
         this.ui.visible('LIB_EMPTY', photos.length === 0),
         this.ui.visible('BTN_LIB_PREV', this.libPage > 0),
         this.ui.visible('BTN_LIB_NEXT', this.libPage < totalPages - 1),
         this.ui.visible('BTN_LIB_REORDER', photos.length >= 2),
-        this.ui.visible('BTN_LIB_START', stats.enabledCount > 0),
-        this.ui.cells('BTN_LIB_ADD_LS', 0, {
-            Text1stRow: 'Receive via LocalSend',
-            Text2ndRow: this._localSendSubtitle()
-        })
+        this.ui.visible('BTN_PHOTOS_CLEAR_ALL', photos.length > 0)
     ];
 
     for (var i = 0; i < PAGE_SIZE; i++) {
@@ -1173,7 +1174,7 @@ PictureFrameController.prototype.renderPhotoDetail = function () {
             Text2ndRow: photo.enabled ? 'On — Included in Picture Frame' : 'Off — Hidden from Picture Frame'
         }),
         this.ui.cells('BTN_DET_CROP', 0, {
-            Text1stRow: 'Adjust Crop & Position',
+            Text1stRow: 'Adjust View',
             Text2ndRow: framing
         }),
         this.ui.visible('BTN_DET_MOVE_UP', idx > 0),
@@ -1188,19 +1189,19 @@ PictureFrameController.prototype.onToggleDetailEnabled = function () {
     if (!photo) return Promise.resolve();
     this.album.setPhotoEnabled(photo.id, !photo.enabled);
     this.syncEntryState();
-    return Promise.all([this.renderPhotoDetail(), this.renderMyPhotos(), this.renderSettings(), this.renderWelcome()]);
+    return Promise.all([this.renderPhotoDetail(), this.renderPhotos(), this.renderHome()]);
 };
 
 PictureFrameController.prototype.onMoveDetail = function (delta) {
     if (!this.selectedPhotoId) return Promise.resolve();
     this.album.movePhoto(this.selectedPhotoId, delta);
-    return Promise.all([this.renderPhotoDetail(), this.renderMyPhotos()]);
+    return Promise.all([this.renderPhotoDetail(), this.renderPhotos()]);
 };
 
 PictureFrameController.prototype.onMoveDetailFirst = function () {
     if (!this.selectedPhotoId) return Promise.resolve();
     this.album.movePhotoToFirst(this.selectedPhotoId);
-    return Promise.all([this.renderPhotoDetail(), this.renderMyPhotos()]);
+    return Promise.all([this.renderPhotoDetail(), this.renderPhotos()]);
 };
 
 PictureFrameController.prototype.promptDeleteDetail = function () {
@@ -1216,9 +1217,8 @@ PictureFrameController.prototype.promptDeleteDetail = function () {
             self.selectedPhotoId = null;
             self.syncEntryState();
             return Promise.all([
-                self.renderMyPhotos(),
-                self.renderSettings(),
-                self.renderWelcome()
+                self.renderPhotos(),
+                self.renderHome()
             ]).then(function () {
                 return self.ui.close('PHOTO_DETAIL');
             });
@@ -1242,12 +1242,9 @@ PictureFrameController.prototype.promptClearAll = function () {
             self.selectedPhotoId = null;
             self.syncEntryState();
             return Promise.all([
-                self.renderMyPhotos(),
-                self.renderSettings(),
-                self.renderWelcome()
-            ]).then(function () {
-                return self.ui.open('WELCOME');
-            });
+                self.renderPhotos(),
+                self.renderHome()
+            ]);
         }
     );
 };
@@ -1339,7 +1336,7 @@ PictureFrameController.prototype.onReorderSlotClick = function (slotIdx) {
     }
     this.album.movePhotoToIndex(this.reorderPickedId, idx);
     this.reorderPickedId = null;
-    return Promise.all([this.renderReorder(), this.renderMyPhotos()]);
+    return Promise.all([this.renderReorder(), this.renderPhotos()]);
 };
 
 PictureFrameController.prototype.onReorderStep = function (delta) {
@@ -1348,7 +1345,7 @@ PictureFrameController.prototype.onReorderStep = function (delta) {
     if (nextIdx >= 0) {
         this.reorderPage = Math.floor(nextIdx / PAGE_SIZE);
     }
-    return Promise.all([this.renderReorder(), this.renderMyPhotos()]);
+    return Promise.all([this.renderReorder(), this.renderPhotos()]);
 };
 
 /* ---------------- Crop & Position Editor (GPU + Software Fallback) ---------------- */
@@ -1529,7 +1526,7 @@ PictureFrameController.prototype._finishEditorReturn = function () {
         }
         return this.ui.open('FRAME');
     }
-    return Promise.all([this.renderPhotoDetail(), this.renderMyPhotos()]);
+    return Promise.all([this.renderPhotoDetail(), this.renderPhotos()]);
 };
 
 PictureFrameController.prototype.renderFallbackEditor = function () {
@@ -1878,9 +1875,8 @@ PictureFrameController.prototype._importUsbBatch = function (entries) {
         self.usbSelected = Object.create(null);
         return Promise.all([
             self.renderUsbBrowser(),
-            self.renderMyPhotos(),
-            self.renderSettings(),
-            self.renderWelcome()
+            self.renderPhotos(),
+            self.renderHome()
         ]);
     }).then(function () {
         if (added > 0) {
@@ -1930,9 +1926,7 @@ PictureFrameController.prototype.refreshLocalSendProbe = function (force) {
         self._lsProbeInflight = null;
         self._lastLsProbeAt = Date.now();
         self.lsProbe = res;
-        self.renderWelcome();
-        self.renderSettings();
-        if (self.ui.isVisible('MY_PHOTOS')) self.renderMyPhotos();
+        self.renderPhotos();
         if (self.ui.isVisible('LOCALSEND_RECEIVE')) self.renderLocalSend();
         return res;
     }).catch(function () {
@@ -2140,9 +2134,8 @@ PictureFrameController.prototype._handleLsTransferDone = function (ev) {
             }
 
             return Promise.all([
-                self.renderMyPhotos(),
-                self.renderSettings(),
-                self.renderWelcome(),
+                self.renderPhotos(),
+                self.renderHome(),
                 self.renderLocalSend()
             ]).then(function () {
                 if (added > 0 && self.ui.isVisible('LOCALSEND_RECEIVE')) {
@@ -2173,7 +2166,7 @@ PictureFrameController.prototype.renderLocalSend = function () {
             this.ui.visible('BTN_LS_INCOMING', false),
             this.ui.visible('BTN_LS_CANCEL', false),
             this.ui.visible('BTN_LS_RECHECK', true),
-            this.ui.visible('BTN_LS_PHOTOS', this.album.listPhotos().length > 0)
+            this.ui.visible('BTN_LS_DONE', true)
         ]);
     }
 
@@ -2216,7 +2209,7 @@ PictureFrameController.prototype.renderLocalSend = function () {
         this.ui.visible('BTN_LS_INCOMING', Boolean(pending)),
         this.ui.visible('BTN_LS_CANCEL', Boolean(activeTr && activeTr.direction === 'in')),
         this.ui.visible('BTN_LS_RECHECK', false),
-        this.ui.visible('BTN_LS_PHOTOS', this.album.listPhotos().length > 0)
+        this.ui.visible('BTN_LS_DONE', true)
     ]);
 };
 

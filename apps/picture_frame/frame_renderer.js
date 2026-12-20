@@ -365,7 +365,7 @@ function FrameRenderer(opts) {
     this.viewerFadeStart = 0;
     this.viewerFading = false;
     this.viewerMenuOpen = false;
-    this.viewerFocusIdx = 4;      // default focus on Settings when opened by controller
+    this.viewerFocusIdx = 4;      // default focus on Menu when opened by controller
     this.viewerPressedId = null;
     this._menuTimer = null;
 
@@ -830,7 +830,7 @@ FrameRenderer.prototype.getViewerButtons = function () {
         { id: 'pause', label: pauseLabel, w: 165, disabled: !this.viewerMeta.canPause },
         { id: 'next', label: 'Next', icon: 'right', w: 170 },
         { id: 'adjust', label: 'Adjust View', w: 225 },
-        { id: 'settings', label: 'Settings', w: 195 },
+        { id: 'menu', label: 'Menu', w: 175 },
         { id: 'exit', label: 'Exit', w: 150 }
     ];
     var gap = 14;
@@ -1425,7 +1425,7 @@ FrameRenderer.prototype._processControllerState = function (knobPos, pressed, ti
 FrameRenderer.prototype._handleViewerController = function (knobDelta, justPressed, tilt, prevTilt) {
     if (!this.viewerMenuOpen) {
         if (justPressed) {
-            this.viewerFocusIdx = 4; // Settings
+            this.viewerFocusIdx = 4; // Menu
             this.setViewerMenuOpen(true);
             return;
         }
