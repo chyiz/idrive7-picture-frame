@@ -60,7 +60,7 @@ function friendlyImportError(err) {
         return 'Not enough storage space left in Picture Frame. Remove some photos first.';
     }
     if (code === 'ENOENT' || code === 'EACCES' || code === 'EIO' || code === 'EPERM') {
-        return 'Could not read the photo file from the USB drive.';
+        return 'Could not read the photo file.';
     }
     if (/^(Photo |Not enough storage|Unsupported or unreadable)/.test(msg)) {
         return msg;
@@ -105,6 +105,8 @@ function PictureFrameController(opts) {
     this.usbPage = 0;
     this.usbSelected = Object.create(null); // fullPath -> entry
     this.usbPreviewCache = Object.create(null); // fullPath -> stagedPngPath
+    this._usbImporting = false;
+    this._usbPreviewReqId = 0;
 
     // LocalSend state
     this.lsProbe = null; // last probeLocalSend result
@@ -114,6 +116,8 @@ function PictureFrameController(opts) {
     this.lsLastPromptedId = null;
     this.lsPopupOpen = false;
     this._lsTick = null;
+    this._lsImportQueue = Promise.resolve();
+    this._lsImporting = false;
 
     // Frame / Editor active state
     this._frameActive = false;
@@ -161,6 +165,7 @@ PictureFrameController.prototype.init = function () {
     var ui = this.ui;
 
     this._cleanupTempDir();
+    this._cleanupInboxDir();
 
     // Welcome screen
     ui.onClick('BTN_WLC_USB', function () { return self.openUsbBrowser(); });
@@ -1571,21 +1576,30 @@ PictureFrameController.prototype.renderUsbBrowser = function () {
 
 PictureFrameController.prototype._previewUsbEntry = function (entry) {
     if (!entry || entry.isDir) return this._clearPreview('USB_PREVIEW');
+    if (entry.size && entry.size > codec.MAX_FILE_BYTES) {
+        return this._clearPreview('USB_PREVIEW');
+    }
     try {
         var cached = this.usbPreviewCache[entry.fullPath];
         if (cached && fs.existsSync(cached)) {
             return this._setPreviewFromFile('USB_PREVIEW', cached);
         }
-        var decoded = codec.decodePhotoFile(entry.fullPath, { maxSide: 640 });
-        if (!decoded) return this._clearPreview('USB_PREVIEW');
+    } catch (e) {}
+
+    var reqId = ++this._usbPreviewReqId;
+    var self = this;
+    return codec.decodePhotoFileAsync(entry.fullPath, { maxSide: 640 }).then(function (decoded) {
+        if (reqId !== self._usbPreviewReqId) return;
+        if (!decoded) return self._clearPreview('USB_PREVIEW');
         var defView = viewport.makeFillView(decoded.w, decoded.h, PREVIEW_W, PREVIEW_H);
         var png = codec.renderViewportPng(decoded, defView, PREVIEW_W, PREVIEW_H, { level: 1 });
-        var staged = this._stageBytes('usb_prev_' + (++this._stageSeq) + '.png', png);
-        if (staged) this.usbPreviewCache[entry.fullPath] = staged;
-        return this._setGraphicPng('USB_PREVIEW', 'Illustration', png);
-    } catch (e) {
-        return this._clearPreview('USB_PREVIEW');
-    }
+        var staged = self._stageBytes('usb_prev_' + (++self._stageSeq) + '.png', png);
+        if (staged) self.usbPreviewCache[entry.fullPath] = staged;
+        return self._setGraphicPng('USB_PREVIEW', 'Illustration', png);
+    }).catch(function () {
+        if (reqId !== self._usbPreviewReqId) return;
+        return self._clearPreview('USB_PREVIEW');
+    });
 };
 
 PictureFrameController.prototype.onUsbSlotFocus = function (slotIdx) {
@@ -1647,32 +1661,48 @@ PictureFrameController.prototype.onUsbUp = function () {
 };
 
 PictureFrameController.prototype._importUsbBatch = function (entries) {
+    if (this._usbImporting || !entries || !entries.length) return Promise.resolve();
+    this._usbImporting = true;
+    var self = this;
     var added = 0;
     var failed = 0;
     var lastErr = '';
-    for (var i = 0; i < entries.length; i++) {
-        try {
-            this.album.importFromFile(entries[i].fullPath, {
+    var total = entries.length;
+
+    function importNext(idx) {
+        if (idx >= total) return Promise.resolve();
+        var ent = entries[idx];
+        var prog = total === 1
+            ? 'Importing photo...'
+            : ('Importing photo ' + (idx + 1) + ' of ' + total + '...');
+        return Promise.resolve(self.ui.text('USB_STATUS', prog)).catch(function () {}).then(function () {
+            return self.album.importFromFileAsync(ent.fullPath, {
                 source: 'usb',
-                displayName: entries[i].name,
+                displayName: ent.name,
                 deleteSource: false
             });
+        }).then(function () {
             added++;
-        } catch (err) {
+        }, function (err) {
             failed++;
             var rawErr = err && err.message ? err.message : String(err || 'unreadable');
             lastErr = friendlyImportError(err);
-            this.log.warn('USB import failed for ' + entries[i].name + ': ' + rawErr);
-        }
+            self.log.warn('USB import failed for ' + ent.name + ': ' + rawErr);
+        }).then(function () {
+            return importNext(idx + 1);
+        });
     }
-    this.usbSelected = Object.create(null);
-    var self = this;
-    return Promise.all([
-        this.renderUsbBrowser(),
-        this.renderMyPhotos(),
-        this.renderSettings(),
-        this.renderWelcome()
-    ]).then(function () {
+
+    return importNext(0).then(function () {
+        self._usbImporting = false;
+        self.usbSelected = Object.create(null);
+        return Promise.all([
+            self.renderUsbBrowser(),
+            self.renderMyPhotos(),
+            self.renderSettings(),
+            self.renderWelcome()
+        ]);
+    }).then(function () {
         if (added > 0) {
             var msg = added === 1
                 ? '1 photo was copied to Picture Frame.'
@@ -1683,6 +1713,10 @@ PictureFrameController.prototype._importUsbBatch = function (entries) {
             return self.showNotice('Photos Added', msg);
         }
         return self.showNotice('Import Failed', lastErr || 'Could not import the selected photo.');
+    }).catch(function (err) {
+        self._usbImporting = false;
+        self.log.warn('USB batch import error: ' + (err && err.message ? err.message : err));
+        return self.renderUsbBrowser();
     });
 };
 
@@ -1872,46 +1906,77 @@ PictureFrameController.prototype.onRespondIncoming = function (accept) {
 };
 
 PictureFrameController.prototype._handleLsTransferDone = function (ev) {
-    if (!ev) return;
+    if (!ev) return Promise.resolve();
     if (!ev.ok) {
         this.lsStatusNotice = lsBridge.friendlyReceiveError({ message: ev.error || 'Transfer failed' });
-        this.renderLocalSend();
-        return;
+        return this.renderLocalSend();
     }
-    var files = Array.isArray(ev.files) ? ev.files : [];
-    var added = 0;
-    var skipped = 0;
-    for (var i = 0; i < files.length; i++) {
-        var f = files[i];
-        if (!f || !f.path) continue;
-        try {
-            this.album.importFromFile(f.path, {
+    var files = (Array.isArray(ev.files) ? ev.files : []).filter(function (f) { return f && f.path; });
+    if (!files.length) return this.renderLocalSend();
+
+    var self = this;
+    this._lsImportQueue = this._lsImportQueue.then(function () {
+        self._lsImporting = true;
+        var added = 0;
+        var skipped = 0;
+        var lastErr = '';
+        var total = files.length;
+
+        self.lsStatusNotice = total === 1
+            ? 'Processing received photo...'
+            : ('Processing ' + total + ' received photos...');
+        self.renderLocalSend();
+
+        function processNext(idx) {
+            if (idx >= total) return Promise.resolve();
+            var f = files[idx];
+            if (total > 1) {
+                self.lsStatusNotice = 'Processing photo ' + (idx + 1) + ' of ' + total + '...';
+                self.renderLocalSend();
+            }
+            return self.album.importFromFileAsync(f.path, {
                 source: 'localsend',
                 displayName: f.fileName || path.basename(f.path),
                 deleteSource: true
+            }).then(function () {
+                added++;
+            }, function (err) {
+                skipped++;
+                lastErr = friendlyImportError(err);
+                try { fs.unlinkSync(f.path); } catch (e) {}
+                self.log.warn('LocalSend photo import skipped ' + (f.fileName || '') + ': ' + err);
+            }).then(function () {
+                return processNext(idx + 1);
             });
-            added++;
-        } catch (err) {
-            skipped++;
-            try { fs.unlinkSync(f.path); } catch (e) {}
-            this.log.warn('LocalSend photo import skipped ' + (f.fileName || '') + ': ' + err);
         }
-    }
 
-    if (added > 0) {
-        this.lsStatusNotice = 'Added ' + added + (added === 1 ? ' photo' : ' photos') + ' to Picture Frame!' +
-            (skipped > 0 ? (' (' + skipped + ' skipped)') : '');
-    } else if (skipped > 0) {
-        this.lsStatusNotice = 'Received files were not supported photo formats (use JPG, PNG, or BMP).';
-    }
+        return processNext(0).then(function () {
+            self._lsImporting = false;
+            if (added > 0) {
+                self.lsStatusNotice = 'Added ' + added + (added === 1 ? ' photo' : ' photos') + ' to Picture Frame.' +
+                    (skipped > 0 ? (' ' + skipped + ' skipped.') : '');
+            } else if (skipped > 0) {
+                self.lsStatusNotice = lastErr || 'Received files were not supported photo formats (use JPG, PNG, or BMP).';
+            }
 
-    this.renderMyPhotos();
-    this.renderSettings();
-    this.renderWelcome();
-    this.renderLocalSend();
-    if (added > 0 && this.ui.isVisible('LOCALSEND_RECEIVE')) {
-        this.showNotice('Photos Received', this.lsStatusNotice);
-    }
+            return Promise.all([
+                self.renderMyPhotos(),
+                self.renderSettings(),
+                self.renderWelcome(),
+                self.renderLocalSend()
+            ]).then(function () {
+                if (added > 0 && self.ui.isVisible('LOCALSEND_RECEIVE')) {
+                    return self.showNotice('Photos Received', self.lsStatusNotice);
+                }
+            });
+        }, function (err) {
+            self._lsImporting = false;
+            self.log.warn('LocalSend import queue error: ' + err);
+            self.lsStatusNotice = 'Could not import the received photo.';
+            return self.renderLocalSend();
+        });
+    });
+    return this._lsImportQueue;
 };
 
 PictureFrameController.prototype.renderLocalSend = function () {
@@ -1940,7 +2005,10 @@ PictureFrameController.prototype.renderLocalSend = function () {
 
     var statusLine;
     var hintLine;
-    if (activeTr && activeTr.direction === 'in') {
+    if (this._lsImporting) {
+        statusLine = this.lsStatusNotice || 'Processing received photo...';
+        hintLine = 'Preparing photo for your display...';
+    } else if (activeTr && activeTr.direction === 'in') {
         var pct = Number(activeTr.percent) || 0;
         var done = Number(activeTr.filesDone) || 0;
         var total = Number(activeTr.filesTotal) || 1;
@@ -2036,6 +2104,17 @@ PictureFrameController.prototype._cleanupTempDir = function () {
             fs.readdirSync(this._tmpStageDir).forEach(function (f) {
                 try { fs.unlinkSync(path.join(this._tmpStageDir, f)); } catch (e) {}
             }, this);
+        }
+    } catch (e) {}
+};
+
+PictureFrameController.prototype._cleanupInboxDir = function () {
+    try {
+        var inboxDir = path.join(this.dataDir, lsBridge.RECEIVE_SUBDIR);
+        if (fs.existsSync(inboxDir)) {
+            fs.readdirSync(inboxDir).forEach(function (f) {
+                try { fs.unlinkSync(path.join(inboxDir, f)); } catch (e) {}
+            });
         }
     } catch (e) {}
 };
@@ -2146,6 +2225,7 @@ PictureFrameController.prototype.shutdown = function () {
         this.renderer.close();
     }
     this._cleanupTempDir();
+    this._cleanupInboxDir();
 };
 
 module.exports = {

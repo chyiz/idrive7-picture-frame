@@ -347,6 +347,84 @@ test('codec decodes real baseline JPEG (full, scaled decodeScaled, and EXIF Orie
     assert(rot.rgba[trOff] > 190 && rot.rgba[trOff + 1] < 80, 'rotated top-right should be reddish');
 });
 
+test('large 20+ MB high-res JPEG and 4K PNG import asynchronously via streaming decode and normalize to compact display-ready JPEG', function () {
+    var dir = makeTempDir('pf-big-album-');
+    var inboxDir = makeTempDir('pf-big-inbox-');
+    function cleanup() { rmrf(dir); rmrf(inboxDir); }
+
+    try {
+        // Generate a real high-resolution 6000x4000 (24 MP) high-detail baseline JPEG (>20 MB)
+        var W = 6000, H = 4000;
+        var rgba = Buffer.allocUnsafe(W * H * 4);
+        var state = 0x12345678;
+        for (var y = 0; y < H; y++) {
+            var rowOff = y * W * 4;
+            for (var x = 0; x < W; x++) {
+                state = (Math.imul(state, 1664525) + 1013904223) | 0;
+                rgba[rowOff++] = ((x * 255 / W) ^ (state & 0x7f)) & 0xff;
+                rgba[rowOff++] = ((y * 255 / H) ^ ((state >>> 8) & 0x7f)) & 0xff;
+                rgba[rowOff++] = (((x + y) & 0xff) ^ ((state >>> 16) & 0x7f)) & 0xff;
+                rgba[rowOff++] = 255;
+            }
+        }
+        var bigJpg = codec.encodeJpegRgb(W, H, rgba, 98);
+        rgba = null;
+        assert(bigJpg.length > 18 * 1024 * 1024, 'expected >18 MB test JPEG, got ' + bigJpg.length);
+        var bigJpgPath = path.join(inboxDir, 'camera_24mp.jpg');
+        fs.writeFileSync(bigJpgPath, bigJpg);
+        bigJpg = null;
+
+        // Also generate a large 3200x2400 PNG
+        var bigPng = makeTestPng(3200, 2400, function (x, y) {
+            return [(x * 3) & 255, (y * 5) & 255, ((x ^ y) * 7) & 255, 255];
+        });
+        var bigPngPath = path.join(inboxDir, 'huge_4k.png');
+        fs.writeFileSync(bigPngPath, bigPng);
+        bigPng = null;
+
+        var store = new albumMod.AlbumStore({ dataDir: dir });
+        var ticks = 0;
+        var tickTimer = setInterval(function () { ticks++; }, 5);
+
+        return store.importFromFileAsync(bigJpgPath, {
+            source: 'localsend',
+            displayName: 'camera_24mp.jpg',
+            deleteSource: true
+        }).then(function (entry) {
+            clearInterval(tickTimer);
+            assert(ticks >= 1, 'streaming async JPEG decode should yield to event loop');
+            assert.strictEqual(entry.width, 1920);
+            assert.strictEqual(entry.height, 1280);
+            assert.strictEqual(entry.origWidth, 6000);
+            assert.strictEqual(entry.origHeight, 4000);
+            assert(entry.fileBytes < 2 * 1024 * 1024, 'normalized stored JPEG should be <2 MB, got ' + entry.fileBytes);
+            assert.strictEqual(fs.existsSync(bigJpgPath), false, 'source 20+ MB inbox file must be removed');
+            assert(fs.existsSync(store.getPhotoPath(entry)), 'stored normalized JPEG missing');
+            assert(fs.existsSync(store.getThumbPath(entry)), 'thumbnail missing');
+
+            return store.importFromFileAsync(bigPngPath, {
+                source: 'usb',
+                displayName: 'huge_4k.png',
+                deleteSource: false
+            });
+        }).then(function (pngEntry) {
+            assert.strictEqual(pngEntry.width, 1920);
+            assert.strictEqual(pngEntry.height, 1440);
+            assert.strictEqual(pngEntry.origWidth, 3200);
+            assert.strictEqual(pngEntry.origHeight, 2400);
+            assert(pngEntry.fileBytes < 2 * 1024 * 1024, 'normalized PNG should store as compact JPEG');
+            cleanup();
+        }, function (err) {
+            clearInterval(tickTimer);
+            cleanup();
+            throw err;
+        });
+    } catch (err) {
+        cleanup();
+        throw err;
+    }
+});
+
 /* ---------------- 2. Viewport Math Tests ---------------- */
 
 test('viewport computes Fill, Fit, clamping, panning, and anchored pinch-to-zoom', function () {
@@ -873,8 +951,10 @@ test('full RHMI user journey: Welcome -> LocalSend notices -> USB & LocalSend im
                     ok: true,
                     files: [{ fileName: 'phone_photo.png', path: deliveredPath, size: 5000 }]
                 });
-                assert.strictEqual(album.listPhotos().length, 3);
-                assert.strictEqual(fs.existsSync(deliveredPath), false, 'inbox temp file should be cleaned up');
+                return ctrl._lsImportQueue.then(function () {
+                    assert.strictEqual(album.listPhotos().length, 3);
+                    assert.strictEqual(fs.existsSync(deliveredPath), false, 'inbox temp file should be cleaned up');
+                });
             });
         }).then(function () {
             // 6. Configure slideshow duration (30s) and order (random_start_ordered)

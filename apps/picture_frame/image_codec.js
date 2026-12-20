@@ -13,10 +13,11 @@ var fs = require('fs');
 var path = require('path');
 var zlib = require('zlib');
 var jpegDecoder = require('./lib/jpeg_decoder');
+var jpegEncoder = require('./lib/jpeg_encoder');
 var viewport = require('./viewport');
 
 var SUPPORTED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.bmp'];
-var MAX_FILE_BYTES = 25 * 1024 * 1024;
+var MAX_FILE_BYTES = 40 * 1024 * 1024;
 var DEFAULT_MAX_SIDE = 1920;
 
 var CRC_TABLE = (function () {
@@ -302,7 +303,7 @@ function paeth(a, b, c) {
     return pb <= pc ? b : c;
 }
 
-function decodePng(buf, maxSide) {
+function parsePngMeta(buf) {
     if (!isPng(buf)) return null;
     var w = 0, h = 0, depth = 0, colorType = 0, interlace = 0;
     var palette = null;
@@ -336,105 +337,239 @@ function decodePng(buf, maxSide) {
 
     if (!w || !h || interlace !== 0 || !idat.length) return null;
     if (depth !== 8 && depth !== 16) return null;
-    if (w * h > 36 * 1000 * 1000) return null; // safety cap 36 MP
+    if (w * h > 120 * 1000 * 1000) return null;
 
     var ch = colorType === 6 ? 4 : (colorType === 2 ? 3 : (colorType === 4 ? 2 : (colorType === 0 || colorType === 3 ? 1 : 0)));
     if (!ch || (colorType === 3 && (!palette || depth !== 8))) return null;
 
-    var raw;
-    try {
-        raw = zlib.inflateSync(Buffer.concat(idat));
-    } catch (e) {
-        return null;
+    return {
+        w: w, h: h, depth: depth, colorType: colorType,
+        ch: ch, palette: palette, trns: trns, idat: idat
+    };
+}
+
+function createPngRowConsumer(meta, maxSide) {
+    var w = meta.w, h = meta.h, depth = meta.depth, colorType = meta.colorType;
+    var palette = meta.palette, trns = meta.trns;
+    var bytesPerSample = depth === 16 ? 2 : 1;
+    var bpp = meta.ch * bytesPerSample;
+    var rowBytes = w * bpp;
+    var scanBytes = 1 + rowBytes;
+
+    var outW = w, outH = h;
+    if (maxSide > 0 && (w > maxSide || h > maxSide)) {
+        var sc = maxSide / Math.max(w, h);
+        outW = Math.max(1, Math.round(w * sc));
+        outH = Math.max(1, Math.round(h * sc));
     }
 
-    var bytesPerSample = depth === 16 ? 2 : 1;
-    var bpp = ch * bytesPerSample;
-    var rowBytes = w * bpp;
-    if (raw.length < h * (1 + rowBytes)) return null;
+    var outRgba = Buffer.allocUnsafe(outW * outH * 4);
+    var prevRow = Buffer.alloc(rowBytes);
+    var curRow = Buffer.allocUnsafe(rowBytes);
+    var inRow = Buffer.allocUnsafe(scanBytes);
+    var inFill = 0;
+    var curY = 0;
+    var nextDy = 0;
+    var scaleX = w / outW;
+    var scaleY = h / outH;
 
-    var recon = Buffer.allocUnsafe(h * rowBytes);
-    for (var y = 0; y < h; y++) {
-        var fType = raw[y * (1 + rowBytes)];
-        var srcOff = y * (1 + rowBytes) + 1;
-        var dstOff = y * rowBytes;
-        var prevOff = (y - 1) * rowBytes;
+    var srcX = new Int32Array(outW);
+    for (var sx = 0; sx < outW; sx++) {
+        var ix = (sx * scaleX) | 0;
+        if (ix >= w) ix = w - 1;
+        srcX[sx] = ix;
+    }
+
+    function emitOutputRow(dy) {
+        var dstOff = dy * outW * 4;
+        var x, px, r, g, b, a;
+        if (colorType === 6) {
+            if (depth === 8) {
+                for (x = 0; x < outW; x++) {
+                    px = srcX[x] * 4;
+                    a = curRow[px + 3];
+                    if (a === 255) {
+                        outRgba[dstOff++] = curRow[px];
+                        outRgba[dstOff++] = curRow[px + 1];
+                        outRgba[dstOff++] = curRow[px + 2];
+                    } else if (a === 0) {
+                        outRgba[dstOff++] = 0; outRgba[dstOff++] = 0; outRgba[dstOff++] = 0;
+                    } else {
+                        outRgba[dstOff++] = (curRow[px] * a + 127) / 255 | 0;
+                        outRgba[dstOff++] = (curRow[px + 1] * a + 127) / 255 | 0;
+                        outRgba[dstOff++] = (curRow[px + 2] * a + 127) / 255 | 0;
+                    }
+                    outRgba[dstOff++] = 255;
+                }
+            } else {
+                for (x = 0; x < outW; x++) {
+                    px = srcX[x] * 8;
+                    a = curRow[px + 6];
+                    if (a === 255) {
+                        outRgba[dstOff++] = curRow[px];
+                        outRgba[dstOff++] = curRow[px + 2];
+                        outRgba[dstOff++] = curRow[px + 4];
+                    } else if (a === 0) {
+                        outRgba[dstOff++] = 0; outRgba[dstOff++] = 0; outRgba[dstOff++] = 0;
+                    } else {
+                        outRgba[dstOff++] = (curRow[px] * a + 127) / 255 | 0;
+                        outRgba[dstOff++] = (curRow[px + 2] * a + 127) / 255 | 0;
+                        outRgba[dstOff++] = (curRow[px + 4] * a + 127) / 255 | 0;
+                    }
+                    outRgba[dstOff++] = 255;
+                }
+            }
+        } else if (colorType === 2) {
+            for (x = 0; x < outW; x++) {
+                px = srcX[x] * 3 * bytesPerSample;
+                outRgba[dstOff++] = curRow[px];
+                outRgba[dstOff++] = curRow[px + bytesPerSample];
+                outRgba[dstOff++] = curRow[px + bytesPerSample * 2];
+                outRgba[dstOff++] = 255;
+            }
+        } else if (colorType === 0) {
+            for (x = 0; x < outW; x++) {
+                r = curRow[srcX[x] * bytesPerSample];
+                outRgba[dstOff++] = r; outRgba[dstOff++] = r; outRgba[dstOff++] = r; outRgba[dstOff++] = 255;
+            }
+        } else if (colorType === 4) {
+            for (x = 0; x < outW; x++) {
+                px = srcX[x] * 2 * bytesPerSample;
+                r = curRow[px];
+                a = curRow[px + bytesPerSample];
+                if (a !== 255) r = (r * a + 127) / 255 | 0;
+                outRgba[dstOff++] = r; outRgba[dstOff++] = r; outRgba[dstOff++] = r; outRgba[dstOff++] = 255;
+            }
+        } else if (colorType === 3) {
+            for (x = 0; x < outW; x++) {
+                var pi = curRow[srcX[x]];
+                var palOff = pi * 3;
+                r = palette[palOff] || 0;
+                g = palette[palOff + 1] || 0;
+                b = palette[palOff + 2] || 0;
+                a = (trns && pi < trns.length) ? trns[pi] : 255;
+                if (a !== 255) {
+                    r = (r * a + 127) / 255 | 0;
+                    g = (g * a + 127) / 255 | 0;
+                    b = (b * a + 127) / 255 | 0;
+                }
+                outRgba[dstOff++] = r; outRgba[dstOff++] = g; outRgba[dstOff++] = b; outRgba[dstOff++] = 255;
+            }
+        }
+    }
+
+    function processCompleteRow() {
+        var fType = inRow[0];
         for (var i = 0; i < rowBytes; i++) {
-            var x = raw[srcOff + i];
-            var a = i >= bpp ? recon[dstOff + i - bpp] : 0;
-            var b = y > 0 ? recon[prevOff + i] : 0;
-            var c = (y > 0 && i >= bpp) ? recon[prevOff + i - bpp] : 0;
+            var x = inRow[i + 1];
+            var a = i >= bpp ? curRow[i - bpp] : 0;
+            var b = curY > 0 ? prevRow[i] : 0;
+            var c = (curY > 0 && i >= bpp) ? prevRow[i - bpp] : 0;
             var val = x;
             if (fType === 1) val = (x + a) & 0xff;
             else if (fType === 2) val = (x + b) & 0xff;
             else if (fType === 3) val = (x + ((a + b) >> 1)) & 0xff;
             else if (fType === 4) val = (x + paeth(a, b, c)) & 0xff;
-            recon[dstOff + i] = val;
+            curRow[i] = val;
         }
+        while (nextDy < outH) {
+            var targetY = (nextDy * scaleY) | 0;
+            if (targetY > curY && curY + 1 < h) break;
+            emitOutputRow(nextDy);
+            nextDy++;
+        }
+        var tmp = prevRow;
+        prevRow = curRow;
+        curRow = tmp;
+        curY++;
     }
 
-    var rgba = Buffer.allocUnsafe(w * h * 4);
-    var nPx = w * h;
-    if (colorType === 6) {
-        if (depth === 8) {
-            recon.copy(rgba);
-        } else {
-            for (var p6 = 0; p6 < nPx; p6++) {
-                rgba[p6 * 4] = recon[p6 * 8];
-                rgba[p6 * 4 + 1] = recon[p6 * 8 + 2];
-                rgba[p6 * 4 + 2] = recon[p6 * 8 + 4];
-                rgba[p6 * 4 + 3] = recon[p6 * 8 + 6];
+    return {
+        feed: function (chunk) {
+            var pos = 0;
+            var len = chunk.length;
+            while (pos < len && curY < h) {
+                var need = scanBytes - inFill;
+                var take = Math.min(need, len - pos);
+                chunk.copy(inRow, inFill, pos, pos + take);
+                inFill += take;
+                pos += take;
+                if (inFill === scanBytes) {
+                    inFill = 0;
+                    processCompleteRow();
+                }
             }
+        },
+        finish: function () {
+            if (curY < h) return null;
+            return { w: outW, h: outH, origW: w, origH: h, rgba: outRgba, kind: 'png' };
         }
-    } else if (colorType === 2) {
-        for (var p2 = 0; p2 < nPx; p2++) {
-            var s2 = p2 * 3 * bytesPerSample;
-            rgba[p2 * 4] = recon[s2];
-            rgba[p2 * 4 + 1] = recon[s2 + bytesPerSample];
-            rgba[p2 * 4 + 2] = recon[s2 + bytesPerSample * 2];
-            rgba[p2 * 4 + 3] = 255;
-        }
-    } else if (colorType === 0) {
-        for (var p0 = 0; p0 < nPx; p0++) {
-            var g0 = recon[p0 * bytesPerSample];
-            rgba[p0 * 4] = g0;
-            rgba[p0 * 4 + 1] = g0;
-            rgba[p0 * 4 + 2] = g0;
-            rgba[p0 * 4 + 3] = 255;
-        }
-    } else if (colorType === 4) {
-        for (var p4 = 0; p4 < nPx; p4++) {
-            var g4 = recon[p4 * 2 * bytesPerSample];
-            rgba[p4 * 4] = g4;
-            rgba[p4 * 4 + 1] = g4;
-            rgba[p4 * 4 + 2] = g4;
-            rgba[p4 * 4 + 3] = recon[p4 * 2 * bytesPerSample + bytesPerSample];
-        }
-    } else if (colorType === 3) {
-        for (var p3 = 0; p3 < nPx; p3++) {
-            var pi = recon[p3];
-            var palOff = pi * 3;
-            rgba[p3 * 4] = palette[palOff] || 0;
-            rgba[p3 * 4 + 1] = palette[palOff + 1] || 0;
-            rgba[p3 * 4 + 2] = palette[palOff + 2] || 0;
-            rgba[p3 * 4 + 3] = (trns && pi < trns.length) ? trns[pi] : 255;
-        }
-    }
+    };
+}
 
-    var origW = w;
-    var origH = h;
-    if (maxSide > 0 && (w > maxSide || h > maxSide)) {
-        var scale = maxSide / Math.max(w, h);
-        var dw = Math.max(1, Math.round(w * scale));
-        var dh = Math.max(1, Math.round(h * scale));
-        rgba = downscaleRgba(rgba, w, h, dw, dh);
-        w = dw;
-        h = dh;
-    } else {
-        flattenOpaqueBlack(rgba);
+function decodePng(buf, maxSide) {
+    var meta = parsePngMeta(buf);
+    if (!meta) return null;
+    if (meta.w * meta.h > 24 * 1000 * 1000) {
+        // Sync inflate guard; large PNGs should use decodePngAsync streaming inflate
+        return null;
     }
+    var raw;
+    try {
+        raw = zlib.inflateSync(meta.idat.length === 1 ? meta.idat[0] : Buffer.concat(meta.idat));
+    } catch (e) {
+        return null;
+    }
+    var consumer = createPngRowConsumer(meta, maxSide);
+    consumer.feed(raw);
+    return consumer.finish();
+}
 
-    return { w: w, h: h, origW: origW, origH: origH, rgba: rgba, kind: 'png' };
+function decodePngAsync(buf, maxSide) {
+    var meta = parsePngMeta(buf);
+    if (!meta) return Promise.resolve(null);
+    var consumer = createPngRowConsumer(meta, maxSide);
+    return new Promise(function (resolve) {
+        var settled = false;
+        var done = function (res) {
+            if (!settled) { settled = true; resolve(res); }
+        };
+        var inf = zlib.createInflate({ chunkSize: 65536 });
+        inf.on('data', function (chunk) {
+            try {
+                consumer.feed(chunk);
+            } catch (e) {
+                try { inf.destroy(); } catch (e2) {}
+                done(null);
+            }
+        });
+        inf.on('error', function () { done(null); });
+        inf.on('end', function () { done(consumer.finish()); });
+
+        // Feed IDAT slices in small chunks so zlib never buffers the whole file at once
+        var idatList = meta.idat;
+        var idx = 0;
+        var sliceOff = 0;
+        var CHUNK = 65536;
+        function pump() {
+            while (idx < idatList.length) {
+                var src = idatList[idx];
+                var take = Math.min(CHUNK, src.length - sliceOff);
+                var sub = src.slice(sliceOff, sliceOff + take);
+                sliceOff += take;
+                if (sliceOff >= src.length) {
+                    idx++;
+                    sliceOff = 0;
+                }
+                if (!inf.write(sub)) {
+                    inf.once('drain', pump);
+                    return;
+                }
+            }
+            inf.end();
+        }
+        pump();
+    });
 }
 
 function decodeBmp(buf, maxSide) {
@@ -447,20 +582,33 @@ function decodeBmp(buf, maxSide) {
     var bpp = buf.readUInt16LE(28);
     var comp = buf.readUInt32LE(30);
     if (w <= 0 || h <= 0 || comp !== 0 || (bpp !== 24 && bpp !== 32)) return null;
-    if (w * h > 36 * 1000 * 1000) return null;
+    if (w * h > 100 * 1000 * 1000) return null;
 
     var bytesPerPx = bpp / 8;
     var rowStride = Math.ceil((w * bytesPerPx) / 4) * 4;
     if (pixelOffset + rowStride * h > buf.length) return null;
 
-    var rgba = Buffer.allocUnsafe(w * h * 4);
-    for (var y = 0; y < h; y++) {
-        var srcRow = topDown ? y : (h - 1 - y);
+    var outW = w, outH = h;
+    if (maxSide > 0 && (w > maxSide || h > maxSide)) {
+        var scale = maxSide / Math.max(w, h);
+        outW = Math.max(1, Math.round(w * scale));
+        outH = Math.max(1, Math.round(h * scale));
+    }
+
+    var rgba = Buffer.allocUnsafe(outW * outH * 4);
+    var scaleX = w / outW;
+    var scaleY = h / outH;
+    for (var dy = 0; dy < outH; dy++) {
+        var sy = (dy * scaleY) | 0;
+        if (sy >= h) sy = h - 1;
+        var srcRow = topDown ? sy : (h - 1 - sy);
         var srcOff = pixelOffset + srcRow * rowStride;
-        var dstOff = y * w * 4;
-        for (var x = 0; x < w; x++) {
-            var sp = srcOff + x * bytesPerPx;
-            var dp = dstOff + x * 4;
+        var dstOff = dy * outW * 4;
+        for (var dx = 0; dx < outW; dx++) {
+            var sx = (dx * scaleX) | 0;
+            if (sx >= w) sx = w - 1;
+            var sp = srcOff + sx * bytesPerPx;
+            var dp = dstOff + dx * 4;
             rgba[dp] = buf[sp + 2];
             rgba[dp + 1] = buf[sp + 1];
             rgba[dp + 2] = buf[sp];
@@ -468,18 +616,7 @@ function decodeBmp(buf, maxSide) {
         }
     }
 
-    var origW = w;
-    var origH = h;
-    if (maxSide > 0 && (w > maxSide || h > maxSide)) {
-        var scale = maxSide / Math.max(w, h);
-        var dw = Math.max(1, Math.round(w * scale));
-        var dh = Math.max(1, Math.round(h * scale));
-        rgba = downscaleRgba(rgba, w, h, dw, dh);
-        w = dw;
-        h = dh;
-    }
-
-    return { w: w, h: h, origW: origW, origH: origH, rgba: rgba, kind: 'bmp' };
+    return { w: outW, h: outH, origW: w, origH: h, rgba: rgba, kind: 'bmp' };
 }
 
 function decodeJpeg(buf, maxSide) {
@@ -491,7 +628,7 @@ function decodeJpeg(buf, maxSide) {
             formatAsRGBA: true,
             tolerantDecoding: true,
             maxSide: maxSide || DEFAULT_MAX_SIDE,
-            maxMemoryUsageInMB: 192
+            maxMemoryUsageInMB: 110
         });
         if (!out || !out.width || !out.height || !out.data) return null;
         var rgba = Buffer.isBuffer(out.data)
@@ -507,11 +644,44 @@ function decodeJpeg(buf, maxSide) {
             origW: swap ? (out.origHeight || out.height) : (out.origWidth || out.width),
             origH: swap ? (out.origWidth || out.width) : (out.origHeight || out.height),
             rgba: oriented.rgba,
+            orientation: orient,
             kind: 'jpeg'
         };
     } catch (e) {
         return null;
     }
+}
+
+function decodeJpegAsync(buf, maxSide) {
+    if (!isJpeg(buf)) return Promise.resolve(null);
+    var orient = parseExifOrientation(buf);
+    return jpegDecoder.decodeScaledAsync(buf, {
+        useTArray: false,
+        formatAsRGBA: true,
+        tolerantDecoding: true,
+        maxSide: maxSide || DEFAULT_MAX_SIDE,
+        maxMemoryUsageInMB: 110
+    }).then(function (out) {
+        if (!out || !out.width || !out.height || !out.data) return null;
+        var rgba = Buffer.isBuffer(out.data)
+            ? out.data
+            : Buffer.from(out.data.buffer || out.data, out.data.byteOffset || 0, out.data.length);
+        if (rgba.length < out.width * out.height * 4) return null;
+
+        var oriented = applyOrientation(rgba, out.width, out.height, orient);
+        var swap = orient >= 5 && orient <= 8;
+        return {
+            w: oriented.w,
+            h: oriented.h,
+            origW: swap ? (out.origHeight || out.height) : (out.origWidth || out.width),
+            origH: swap ? (out.origWidth || out.width) : (out.origHeight || out.height),
+            rgba: oriented.rgba,
+            orientation: orient,
+            kind: 'jpeg'
+        };
+    }).catch(function () {
+        return null;
+    });
 }
 
 /**
@@ -529,6 +699,18 @@ function decodePhotoBuffer(buf, opts) {
     return null;
 }
 
+function decodePhotoBufferAsync(buf, opts) {
+    opts = opts || {};
+    if (!Buffer.isBuffer(buf) || buf.length < 16 || buf.length > MAX_FILE_BYTES) {
+        return Promise.resolve(null);
+    }
+    var maxSide = opts.maxSide !== undefined ? Number(opts.maxSide) : DEFAULT_MAX_SIDE;
+    if (isJpeg(buf)) return decodeJpegAsync(buf, maxSide);
+    if (isPng(buf)) return decodePngAsync(buf, maxSide);
+    if (isBmp(buf)) return Promise.resolve(decodeBmp(buf, maxSide));
+    return Promise.resolve(null);
+}
+
 function decodePhotoFile(filePath, opts) {
     var st = fs.statSync(filePath);
     if (!st.isFile() || st.size <= 0 || st.size > MAX_FILE_BYTES) {
@@ -536,6 +718,24 @@ function decodePhotoFile(filePath, opts) {
     }
     var buf = fs.readFileSync(filePath);
     return decodePhotoBuffer(buf, opts);
+}
+
+function decodePhotoFileAsync(filePath, opts) {
+    return new Promise(function (resolve) {
+        fs.stat(filePath, function (err, st) {
+            if (err || !st || !st.isFile() || st.size <= 0 || st.size > MAX_FILE_BYTES) {
+                resolve(null);
+                return;
+            }
+            fs.readFile(filePath, function (rErr, buf) {
+                if (rErr || !buf) {
+                    resolve(null);
+                    return;
+                }
+                decodePhotoBufferAsync(buf, opts).then(resolve, function () { resolve(null); });
+            });
+        });
+    });
 }
 
 function pngChunk(type, data) {
@@ -668,7 +868,10 @@ module.exports = {
     applyOrientation: applyOrientation,
     downscaleRgba: downscaleRgba,
     decodePhotoBuffer: decodePhotoBuffer,
+    decodePhotoBufferAsync: decodePhotoBufferAsync,
     decodePhotoFile: decodePhotoFile,
+    decodePhotoFileAsync: decodePhotoFileAsync,
+    encodeJpegRgb: jpegEncoder.encodeJpegRgb,
     encodePngRgb: encodePngRgb,
     renderViewportRgba: renderViewportRgba,
     renderViewportPng: renderViewportPng

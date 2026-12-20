@@ -20,8 +20,9 @@ var viewport = require('./viewport');
 var THUMB_W = 520;
 var THUMB_H = 195; // Exact 1920:720 (8:3) BMW iDrive 7 wide display ratio
 var MAX_STORAGE_BYTES = 85 * 1024 * 1024;
+var MAX_KEEP_ORIGINAL_BYTES = 2 * 1024 * 1024;
 var MAX_PHOTOS = 200;
-var DECODE_CACHE_MAX = 3;
+var DECODE_CACHE_MAX = 2;
 
 function mkdirpSync(dir) {
     var target = path.resolve(dir);
@@ -295,11 +296,26 @@ AlbumStore.prototype._writeThumbnail = function (photo, decodedImg) {
     return newThumb;
 };
 
-/**
- * Imports a photo file from USB or LocalSend inbox into app private storage.
- */
-AlbumStore.prototype.importFromFile = function (srcPath, opts) {
-    opts = opts || {};
+AlbumStore.prototype.decodePhotoAsync = function (id, maxSide) {
+    var photo = this.getPhoto(id);
+    if (!photo) return Promise.resolve(null);
+    if (!maxSide || maxSide === codec.DEFAULT_MAX_SIDE) {
+        var cached = this._cacheGet(id);
+        if (cached) return Promise.resolve(cached);
+    }
+    var full = this.getPhotoPath(photo);
+    if (!full || !fs.existsSync(full)) return Promise.resolve(null);
+    var self = this;
+    return codec.decodePhotoFileAsync(full, { maxSide: maxSide || codec.DEFAULT_MAX_SIDE }).then(function (decoded) {
+        if (!decoded) return null;
+        if (!maxSide || maxSide === codec.DEFAULT_MAX_SIDE) {
+            self._cachePut(id, decoded);
+        }
+        return decoded;
+    });
+};
+
+AlbumStore.prototype._validateImportSource = function (srcPath) {
     if (!srcPath || !fs.existsSync(srcPath)) {
         throw new Error('Photo file could not be read.');
     }
@@ -313,12 +329,10 @@ AlbumStore.prototype.importFromFile = function (srcPath, opts) {
     if (this._state.photos.length >= this.maxPhotos) {
         throw new Error('Photo limit reached. Remove some photos before adding more.');
     }
-    var stats = this.getStats();
-    if (stats.totalBytes + st.size > this.maxStorageBytes) {
-        throw new Error('Not enough storage space left in Picture Frame. Remove some photos first.');
-    }
+    return st;
+};
 
-    var decoded = codec.decodePhotoFile(srcPath, { maxSide: codec.DEFAULT_MAX_SIDE });
+AlbumStore.prototype._commitDecodedImport = function (srcPath, st, decoded, opts) {
     if (!decoded) {
         throw new Error('Unsupported or unreadable photo format.');
     }
@@ -326,10 +340,40 @@ AlbumStore.prototype.importFromFile = function (srcPath, opts) {
     this._ensureDirs();
     this._seq += 1;
     var id = makePhotoId(this._seq);
-    var ext = decoded.kind === 'png' ? '.png' : (decoded.kind === 'bmp' ? '.bmp' : '.jpg');
-    var destFile = id + ext;
-    var destPath = path.join(this.photosDir, destFile);
-    copyFileAtomicSync(srcPath, destPath);
+
+    // Keep small already-oriented display-sized JPEG/PNG as-is; normalize large/high-res/rotated
+    // photos to crisp quality-90 display-sized JPEG so 20+ MB camera photos store in ~300-600 KB
+    // and load quickly without exceeding head-unit memory limits.
+    var origMax = Math.max(decoded.origW || decoded.w, decoded.origH || decoded.h);
+    var keepOriginal = st.size <= MAX_KEEP_ORIGINAL_BYTES &&
+        origMax <= codec.DEFAULT_MAX_SIDE &&
+        (!decoded.orientation || decoded.orientation === 1) &&
+        (decoded.kind === 'jpeg' || decoded.kind === 'png');
+
+    var destFile;
+    var destPath;
+    var storedBytes;
+    var stats = this.getStats();
+
+    if (keepOriginal) {
+        if (stats.totalBytes + st.size > this.maxStorageBytes) {
+            throw new Error('Not enough storage space left in Picture Frame. Remove some photos first.');
+        }
+        var ext = decoded.kind === 'png' ? '.png' : '.jpg';
+        destFile = id + ext;
+        destPath = path.join(this.photosDir, destFile);
+        copyFileAtomicSync(srcPath, destPath);
+        storedBytes = st.size;
+    } else {
+        var jpgBuf = codec.encodeJpegRgb(decoded.w, decoded.h, decoded.rgba, 90);
+        if (stats.totalBytes + jpgBuf.length > this.maxStorageBytes) {
+            throw new Error('Not enough storage space left in Picture Frame. Remove some photos first.');
+        }
+        destFile = id + '.jpg';
+        destPath = path.join(this.photosDir, destFile);
+        writeAtomicSync(destPath, jpgBuf);
+        storedBytes = jpgBuf.length;
+    }
 
     var defaultView = viewport.makeFillView(decoded.w, decoded.h, viewport.DEFAULT_VP_W, viewport.DEFAULT_VP_H);
     var entry = {
@@ -344,7 +388,7 @@ AlbumStore.prototype.importFromFile = function (srcPath, opts) {
         height: decoded.h,
         origWidth: decoded.origW || decoded.w,
         origHeight: decoded.origH || decoded.h,
-        fileBytes: st.size,
+        fileBytes: storedBytes,
         view: defaultView,
         thumbRev: 1
     };
@@ -364,6 +408,34 @@ AlbumStore.prototype.importFromFile = function (srcPath, opts) {
     }
 
     return entry;
+};
+
+/**
+ * Imports a photo file synchronously from USB or LocalSend inbox into app private storage.
+ */
+AlbumStore.prototype.importFromFile = function (srcPath, opts) {
+    opts = opts || {};
+    var st = this._validateImportSource(srcPath);
+    var decoded = codec.decodePhotoFile(srcPath, { maxSide: codec.DEFAULT_MAX_SIDE });
+    return this._commitDecodedImport(srcPath, st, decoded, opts);
+};
+
+/**
+ * Imports a photo file asynchronously (streaming decode with event-loop yields) so large 20+ MB
+ * camera photos import cleanly without freezing RHMI or exceeding head-unit memory limits.
+ */
+AlbumStore.prototype.importFromFileAsync = function (srcPath, opts) {
+    opts = opts || {};
+    var self = this;
+    var st;
+    try {
+        st = this._validateImportSource(srcPath);
+    } catch (err) {
+        return Promise.reject(err);
+    }
+    return codec.decodePhotoFileAsync(srcPath, { maxSide: codec.DEFAULT_MAX_SIDE }).then(function (decoded) {
+        return self._commitDecodedImport(srcPath, st, decoded, opts);
+    });
 };
 
 AlbumStore.prototype.setPhotoEnabled = function (id, enabled) {
