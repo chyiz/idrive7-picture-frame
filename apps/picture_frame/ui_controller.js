@@ -406,20 +406,16 @@ PictureFrameController.prototype.syncEntryState = function () {
 PictureFrameController.prototype._onApplicationStackChanged = function (stack) {
     this._hasRhmiStack = true;
     var rootArr = null;
-    var hasNonRoot = false;
     if (stack && typeof stack === 'object') {
         var keys = Object.keys(stack);
         for (var i = 0; i < keys.length; i++) {
             var k = keys[i];
             var arr = stack[k];
-            if (k === 'ROOT_APP') {
-                if (Array.isArray(arr)) rootArr = arr;
-            } else if (Array.isArray(arr) && arr.length > 0) {
-                hasNonRoot = true;
+            if (k === 'ROOT_APP' && Array.isArray(arr)) {
+                rootArr = arr;
             }
         }
     }
-    this._rhmiHasNonRootOverlay = hasNonRoot;
     if (rootArr && rootArr.length > 0) {
         var topId = Number(rootArr[rootArr.length - 1]);
         this._rhmiTopState = this._stateIdToName[topId] || null;
@@ -443,7 +439,6 @@ PictureFrameController.prototype._getTopScreen = function () {
         }
     }
     if (this._hasRhmiStack) {
-        if (this._rhmiHasNonRootOverlay) return null;
         return this._rhmiTopState;
     }
     for (var i = this._screenStack.length - 1; i >= 0; i--) {
@@ -452,6 +447,10 @@ PictureFrameController.prototype._getTopScreen = function () {
         }
     }
     return null;
+};
+
+PictureFrameController.prototype._isEditorOnFrame = function () {
+    return Boolean(this._editorSession && this._editorSession.hostScreen === 'FRAME');
 };
 
 PictureFrameController.prototype._isFrameForeground = function () {
@@ -463,6 +462,9 @@ PictureFrameController.prototype._isFrameForeground = function () {
 
 PictureFrameController.prototype._isEditorForeground = function () {
     if (this._exiting) return false;
+    if (this._isEditorOnFrame()) {
+        return this._isFrameForeground();
+    }
     if (!this.ui.isVisible('EDITOR')) return false;
     if (typeof this.ui.hasFocus === 'function' && !this.ui.hasFocus('EDITOR')) return false;
     return this._getTopScreen() === 'EDITOR';
@@ -481,7 +483,8 @@ PictureFrameController.prototype._syncForeground = function () {
     this._fgSyncQueued = false;
     if (this._exiting) return;
 
-    var frameTop = this._isFrameForeground();
+    var editorOnFrame = this._isEditorOnFrame();
+    var frameTop = !editorOnFrame && this._isFrameForeground();
     if (frameTop) {
         if (!this._frameActive) {
             this._enterFrameScreen();
@@ -489,13 +492,14 @@ PictureFrameController.prototype._syncForeground = function () {
             this._presentCurrentFrame(false);
         }
     } else if (this._frameActive) {
-        // Preserve current slide if FRAME is still on the stack underneath (e.g. popup/voice/Settings)
+        // Preserve current slide if FRAME is still on the stack underneath (e.g. popup/voice/Menu/Editor)
         var stillOnStack = this.ui.isVisible('FRAME');
         this._leaveFrameScreen();
         if (stillOnStack) this._framePreserveSequence = true;
     }
 
     var editorTop = this._isEditorForeground();
+    var hostName = editorOnFrame ? 'FRAME' : 'EDITOR';
     if (editorTop && this._editorSession) {
         if (!this._editorActive) {
             this._enterEditorScreen();
@@ -506,14 +510,14 @@ PictureFrameController.prototype._syncForeground = function () {
         if (this.renderer && this.renderer.editorView && this._editorSession) {
             this._editorSession.draftView = this.renderer.getEditorView();
         }
-        var editorStillOnStack = this.ui.isVisible('EDITOR');
+        var editorStillOnStack = this.ui.isVisible(hostName);
         this._leaveEditorScreen();
         if (!editorStillOnStack) {
             this._editorSession = null;
             if (this.renderer) this.renderer.editorPhoto = null;
         }
     } else if (!editorTop) {
-        if (!this.ui.isVisible('EDITOR') && this._editorSession && !this._editorOpening) {
+        if (!this.ui.isVisible(hostName) && this._editorSession && !this._editorOpening) {
             this._editorSession = null;
             if (this.renderer) this.renderer.editorPhoto = null;
         }
@@ -542,8 +546,6 @@ PictureFrameController.prototype._onScreenVisible = function (name, visible) {
         this.renderPhotoDetail();
     } else if (name === 'REORDER_PHOTOS' && visible) {
         this.renderReorder();
-    } else if (name === 'EDITOR' && visible) {
-        this._editorOpening = false;
     } else if (name === 'LOCALSEND_RECEIVE' && !visible && !this.lsPopupOpen) {
         // Stop idle receive cleanly when user navigates away from LocalSend screen
         if (this.lsReceiver) {
@@ -562,7 +564,13 @@ PictureFrameController.prototype._onScreenFocus = function (name, focused) {
             if (name === 'FRAME') {
                 this.slideshow.stopTimer();
                 this._cancelFrameShowTimer();
-                if (this.renderer && this.renderer.mode === 'viewer') {
+                if (this._isEditorOnFrame()) {
+                    if (this.renderer && this.renderer.editorView && this._editorSession) {
+                        this._editorSession.draftView = this.renderer.getEditorView();
+                    }
+                    this._cancelEditorShowTimer();
+                }
+                if (this.renderer && (this.renderer.mode === 'viewer' || (this._isEditorOnFrame() && this.renderer.mode === 'editor'))) {
                     this.renderer.hide();
                 }
             } else if (name === 'EDITOR') {
@@ -689,7 +697,7 @@ PictureFrameController.prototype._enterFrameScreen = function () {
         self._presentCurrentFrame(false);
     };
 
-    if (this.showDelayMs > 0 && this.renderer) {
+    if (this.showDelayMs > 0 && this.renderer && !this.renderer.shown) {
         this._frameShowTimer = setTimeout(showNow, this.showDelayMs);
         if (this._frameShowTimer.unref) this._frameShowTimer.unref();
     } else {
@@ -824,9 +832,13 @@ PictureFrameController.prototype.onRendererClosedByHmi = function (prevMode) {
         if (this.renderer && this.renderer.editorView) {
             this._editorSession.draftView = this.renderer.getEditorView();
         }
+        var wasOnFrame = this._isEditorOnFrame();
         this._editorActive = false;
-        if (this._isEditorForeground()) {
-            // Avoid leaving the user on an empty RHMI canvas if the overlay was closed
+        if (wasOnFrame) {
+            this._editorSession = null;
+            if (this.renderer) this.renderer.editorPhoto = null;
+        } else if (this._isEditorForeground()) {
+            // Avoid leaving the user on the EDITOR host screen if the overlay was closed
             this.onGpuEditorCancel();
         }
     }
@@ -837,6 +849,7 @@ PictureFrameController.prototype.onRendererDisconnected = function () {
     this._cancelFrameShowTimer();
     this._cancelEditorShowTimer();
     if (this._editorActive && this._editorSession && this._isEditorForeground()) {
+        var wasOnFrame = this._isEditorOnFrame();
         var sess = this._editorSession;
         var draft = (this.renderer && this.renderer.editorView) ? this.renderer.getEditorView() : sess.draftView;
         var photo = this.album.getPhoto(sess.photoId);
@@ -845,7 +858,10 @@ PictureFrameController.prototype.onRendererDisconnected = function () {
         this._editorOpening = false;
         this._editorSession = null;
         if (this.renderer) this.renderer.editorPhoto = null;
-        if (photo && img) {
+        if (wasOnFrame) {
+            this._framePreserveSequence = true;
+            this._scheduleForegroundSync();
+        } else if (photo && img) {
             this._fallbackFromGpuEditor(photo, img, draft);
         } else {
             this.ui.close('EDITOR');
@@ -1368,7 +1384,7 @@ PictureFrameController.prototype._enterEditorScreen = function () {
         if (!self._editorActive || !self._isEditorForeground() || !self._editorSession) return;
         self._presentEditor();
     };
-    if (this.showDelayMs > 0 && this.renderer) {
+    if (this.showDelayMs > 0 && this.renderer && !this.renderer.shown) {
         this._editorShowTimer = setTimeout(showNow, this.showDelayMs);
         if (this._editorShowTimer.unref) this._editorShowTimer.unref();
     } else {
@@ -1446,20 +1462,42 @@ PictureFrameController.prototype.openCropEditor = function (photoId, origin) {
 
         if (self.renderer && self.renderer.isAvailable()) {
             self._cancelEditorShowTimer();
+
+            // When Adjust View is launched from full-screen FRAME, keep FRAME as the active RHMI
+            // host state and switch the GPU layer directly from viewer -> editor with zero state flicker.
+            if (self._editorOrigin === 'FRAME' && self._isFrameForeground()) {
+                self._frameActive = false;
+                self._framePreserveSequence = true;
+                self._editorOpening = false;
+                self._editorActive = true;
+                self._editorSession = {
+                    photoId: freshPhoto.id,
+                    origin: 'FRAME',
+                    hostScreen: 'FRAME',
+                    draftView: null
+                };
+                self.log.info('openCropEditor in-place on FRAME: ' + freshPhoto.name);
+                self.renderer.showEditor(freshPhoto, img, null);
+                return Promise.resolve();
+            }
+
+            // From PHOTO_DETAIL, open child state EDITOR (ParentState: PHOTO_DETAIL) so BMW RHMI
+            // pushes it cleanly onto the stack and BACK returns directly to PHOTO_DETAIL.
             self._editorActive = false;
             self._editorOpening = true;
             self._editorSession = {
                 photoId: freshPhoto.id,
                 origin: self._editorOrigin,
+                hostScreen: 'EDITOR',
                 draftView: null
             };
             if (self.renderer.shown) {
                 self.renderer.hide();
             }
+            self.log.info('openCropEditor opening EDITOR from ' + self._editorOrigin + ': ' + freshPhoto.name);
             return self.ui.open('EDITOR').then(function () {
                 if (seq !== self._editorOpenSeq) return;
                 if (self._isEditorForeground()) {
-                    self._editorOpening = false;
                     self._syncForeground();
                 } else {
                     self._scheduleForegroundSync();
@@ -1483,6 +1521,7 @@ PictureFrameController.prototype.openCropEditor = function (photoId, origin) {
 };
 
 PictureFrameController.prototype.onGpuEditorSave = function (photoId, newView) {
+    var wasOnFrame = this._isEditorOnFrame();
     this._editorOpening = false;
     this._editorActive = false;
     this._editorSession = null;
@@ -1494,7 +1533,12 @@ PictureFrameController.prototype.onGpuEditorSave = function (photoId, newView) {
     }
     if (this.renderer) {
         this.renderer.editorPhoto = null;
-        this.renderer.hide();
+        if (!wasOnFrame) {
+            this.renderer.hide();
+        }
+    }
+    if (wasOnFrame) {
+        return this._finishEditorReturn();
     }
     var self = this;
     return this.ui.close('EDITOR').then(function () {
@@ -1503,13 +1547,19 @@ PictureFrameController.prototype.onGpuEditorSave = function (photoId, newView) {
 };
 
 PictureFrameController.prototype.onGpuEditorCancel = function () {
+    var wasOnFrame = this._isEditorOnFrame();
     this._editorOpening = false;
     this._editorActive = false;
     this._editorSession = null;
     this._cancelEditorShowTimer();
     if (this.renderer) {
         this.renderer.editorPhoto = null;
-        this.renderer.hide();
+        if (!wasOnFrame) {
+            this.renderer.hide();
+        }
+    }
+    if (wasOnFrame) {
+        return this._finishEditorReturn();
     }
     var self = this;
     return this.ui.close('EDITOR').then(function () {

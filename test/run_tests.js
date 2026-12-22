@@ -1157,13 +1157,13 @@ test('ID7 ParentState graph, consistent non-duplicated menu organization, and ap
         }
     });
 
-    // 1. Verify ParentState graph invariants: HOME, FRAME, EDITOR are independent roots;
-    //    strict 1-hop hierarchy (HOME -> PHOTOS -> USB/LocalSend/Detail/Reorder, HOME -> SETTINGS/ABOUT);
+    // 1. Verify ParentState graph invariants: HOME and FRAME are independent roots;
+    //    every non-root screen has a valid 1-hop ParentState chain ending at HOME
+    //    (including EDITOR -> PHOTO_DETAIL, never an unreachable orphan root);
     //    and NO screen's ParentState chain ever passes through FRAME.
     assert.strictEqual(byName.HOME.id, 1, 'HOME must be screens[0] (default entry root)');
     assert.strictEqual(byName.HOME.parent, null, 'HOME must have no ParentState');
     assert.strictEqual(byName.FRAME.parent, null, 'FRAME must have no ParentState');
-    assert.strictEqual(byName.EDITOR.parent, null, 'EDITOR must have no ParentState');
     assert.strictEqual(byName.PHOTOS.parent, byName.HOME.id, 'PHOTOS must be direct child of HOME');
     assert.strictEqual(byName.SETTINGS.parent, byName.HOME.id, 'SETTINGS must be direct child of HOME');
     assert.strictEqual(byName.ABOUT.parent, byName.HOME.id, 'ABOUT must be direct child of HOME');
@@ -1171,6 +1171,7 @@ test('ID7 ParentState graph, consistent non-duplicated menu organization, and ap
     assert.strictEqual(byName.LOCALSEND_RECEIVE.parent, byName.PHOTOS.id, 'LOCALSEND_RECEIVE must be direct child of PHOTOS');
     assert.strictEqual(byName.PHOTO_DETAIL.parent, byName.PHOTOS.id, 'PHOTO_DETAIL must be direct child of PHOTOS');
     assert.strictEqual(byName.REORDER_PHOTOS.parent, byName.PHOTOS.id, 'REORDER_PHOTOS must be direct child of PHOTOS');
+    assert.strictEqual(byName.EDITOR.parent, byName.PHOTO_DETAIL.id, 'EDITOR must be direct child of PHOTO_DETAIL');
     assert.strictEqual(byName.EDITOR_FALLBACK.parent, byName.PHOTO_DETAIL.id, 'EDITOR_FALLBACK must be direct child of PHOTO_DETAIL');
     Object.keys(byName).forEach(function (name) {
         var cur = byName[name].parent;
@@ -1296,50 +1297,70 @@ test('ID7 ParentState graph, consistent non-duplicated menu organization, and ap
         }).then(function () {
             assert.strictEqual(renderer.shown, false, 'GPU viewer must stay hidden while HOME is on top of FRAME');
 
-            // Return to FRAME, then open EDITOR over FRAME -> GPU enters editor mode and stays in editor mode
+            // Return to FRAME, then open Adjust View from FRAME -> edits in-place on FRAME GPU layer
             emitRealId7Stack(['HOME', 'FRAME']);
             return new Promise(function (res) { setTimeout(res, 15); }).then(function () {
                 assert.strictEqual(renderer.mode, 'viewer');
                 assert.strictEqual(renderer.shown, true);
+                openedLog.length = 0;
                 return ctrl.openCropEditor(added.id, 'FRAME');
             }).then(function () {
-                // Simulate premature stack/focus pulse BEFORE EDITOR reaches top of ROOT_APP
-                emitRealId7Stack(['HOME', 'FRAME']);
-                return new Promise(function (res) { setTimeout(res, 10); });
-            }).then(function () {
-                // Now BMW puts EDITOR on top -> GPU enters editor mode cleanly
-                emitRealId7Stack(['HOME', 'FRAME', 'EDITOR']);
-                return new Promise(function (res) { setTimeout(res, 15); });
-            }).then(function () {
-                assert.strictEqual(renderer.mode, 'editor', 'EDITOR over FRAME must stay in editor mode');
+                assert.strictEqual(openedLog.indexOf('EDITOR'), -1, 'Adjust View from FRAME should edit in-place without opening EDITOR');
+                assert.strictEqual(renderer.mode, 'editor', 'in-place editor on FRAME must enter editor mode immediately');
                 assert.strictEqual(renderer.shown, true);
-                // Adjust zoom, simulate transient focus loss + regain -> draftView preserved!
+                // Adjust zoom, simulate transient FRAME focus loss + regain -> draftView preserved!
                 renderer.handleCcuEvent({ knob: 100, press: 0, tilt: 0 });
                 renderer.handleCcuEvent({ knob: 105, press: 0, tilt: 0 });
                 var zoomedVal = renderer.getEditorView().zoom;
                 assert(zoomedVal > 1.2, 'expected zoomed draft view');
-                focusState.EDITOR = false;
-                focusCbs.forEach(function (fn) { fn('EDITOR', false); });
+                focusState.FRAME = false;
+                focusCbs.forEach(function (fn) { fn('FRAME', false); });
                 return new Promise(function (res) { setTimeout(res, 10); }).then(function () {
-                    assert.strictEqual(renderer.shown, false, 'transient focus loss hides GPU editor');
-                    focusState.EDITOR = true;
-                    focusCbs.forEach(function (fn) { fn('EDITOR', true); });
+                    assert.strictEqual(renderer.shown, false, 'transient focus loss hides in-place GPU editor');
+                    focusState.FRAME = true;
+                    focusCbs.forEach(function (fn) { fn('FRAME', true); });
                     return new Promise(function (res) { setTimeout(res, 15); });
                 }).then(function () {
                     assert.strictEqual(renderer.mode, 'editor');
                     assert.strictEqual(renderer.shown, true);
                     assert(Math.abs(renderer.getEditorView().zoom - zoomedVal) < 0.01,
-                        'in-progress zoom draftView must be restored after transient focus loss');
+                        'in-progress zoom draftView must be restored after transient FRAME focus loss');
                 });
             }).then(function () {
-                // Close EDITOR -> returns cleanly to FRAME viewer mode
+                // Cancel in-place editor -> returns immediately to FRAME viewer mode
                 return ctrl.onGpuEditorCancel().then(function () {
-                    emitRealId7Stack(['HOME', 'FRAME']);
                     return new Promise(function (res) { setTimeout(res, 15); });
                 });
             }).then(function () {
-                assert.strictEqual(renderer.mode, 'viewer', 'closing EDITOR must resume FRAME viewer mode');
+                assert.strictEqual(renderer.mode, 'viewer', 'closing in-place editor must resume FRAME viewer mode');
                 assert.strictEqual(renderer.shown, true);
+
+                // Now test Adjust View from PHOTO_DETAIL -> opens child state EDITOR (ParentState: PHOTO_DETAIL)
+                emitRealId7Stack(['HOME', 'PHOTOS', 'PHOTO_DETAIL']);
+                return new Promise(function (res) { setTimeout(res, 15); });
+            }).then(function () {
+                assert.strictEqual(renderer.shown, false);
+                openedLog.length = 0;
+                return ctrl.openCropEditor(added.id, 'PHOTO_DETAIL');
+            }).then(function () {
+                assert(openedLog.indexOf('EDITOR') >= 0, 'Adjust View from PHOTO_DETAIL must open EDITOR child state');
+                // Simulate stale in-flight stack pulse BEFORE EDITOR arrives on ROOT_APP
+                emitRealId7Stack(['HOME', 'PHOTOS', 'PHOTO_DETAIL']);
+                return new Promise(function (res) { setTimeout(res, 10); });
+            }).then(function () {
+                // Now BMW pushes EDITOR onto PHOTO_DETAIL -> GPU enters editor mode cleanly
+                emitRealId7Stack(['HOME', 'PHOTOS', 'PHOTO_DETAIL', 'EDITOR']);
+                return new Promise(function (res) { setTimeout(res, 15); });
+            }).then(function () {
+                assert.strictEqual(renderer.mode, 'editor', 'EDITOR over PHOTO_DETAIL must enter editor mode');
+                assert.strictEqual(renderer.shown, true);
+                return ctrl.onGpuEditorSave(added.id, { zoom: 1.5, cx: 0.4, cy: 0.6 }).then(function () {
+                    emitRealId7Stack(['HOME', 'PHOTOS', 'PHOTO_DETAIL']);
+                    return new Promise(function (res) { setTimeout(res, 15); });
+                });
+            }).then(function () {
+                assert.strictEqual(renderer.shown, false, 'saving from PHOTO_DETAIL EDITOR returns cleanly to PHOTO_DETAIL');
+                assert.strictEqual(album.getPhoto(added.id).view.zoom, 1.5);
                 ctrl.shutdown();
             });
         });

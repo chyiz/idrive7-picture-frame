@@ -183,11 +183,12 @@
     },
     {
       "name": "EDITOR",
-      "kind": "canvas",
+      "kind": "menu",
+      "widget": "LT_State_Wide",
       "title": "Adjust View",
-      "parent": false,
+      "parentState": "PHOTO_DETAIL",
       "items": [
-        ["graphic", "EDITOR_GFX"]
+        ["text", "EDITOR_GFX", "Opening Adjust View...", {"2": 1, "3": 0}]
       ]
     },
     {
