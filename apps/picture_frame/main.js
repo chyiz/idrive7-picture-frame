@@ -11,6 +11,7 @@
  */
 
 var mgu = require('./kit/mgu');
+var i18n = require('./i18n');
 var AlbumStore = require('./album_store').AlbumStore;
 var UsbBrowser = require('./usb_import').UsbBrowser;
 var SlideshowController = require('./slideshow').SlideshowController;
@@ -41,6 +42,10 @@ mgu.run({
         var settings = ctx.settings;
         var log = ctx.log;
 
+        var cliLang = i18n.parseCliLanguage(process.argv);
+        var initSetting = settings && typeof settings.get === 'function' ? settings.get('language') : 'auto';
+        var initLang = i18n.resolveLanguage(initSetting, null, cliLang);
+
         var album = new AlbumStore({
             dataDir: ctx.dataDir,
             log: log
@@ -49,6 +54,7 @@ mgu.run({
         var slideshow = new SlideshowController();
         var renderer = new FrameRenderer({
             appId: (ctx.spec && ctx.spec.id) || 'picture_frame',
+            lang: initLang,
             log: log
         });
         renderer.connect();
@@ -60,6 +66,7 @@ mgu.run({
             usb: usb,
             slideshow: slideshow,
             renderer: renderer,
+            cliLang: cliLang,
             dataDir: ctx.dataDir,
             version: (ctx.spec && ctx.spec.version) || '0.1.0',
             log: log
@@ -69,6 +76,8 @@ mgu.run({
 
         var ccuSub = null;
         var vcSub = null;
+        var hmiCtxSub = null;
+        var hmiCtx2Sub = null;
         if (signals && typeof signals.watch === 'function') {
             signals.watch('de.bmw.infotainment.controlelements.FrontCCU', '1', {
                 statusRotaryEncoderState: function (v) {
@@ -88,23 +97,40 @@ mgu.run({
             }, log).then(function (sub) {
                 vcSub = sub;
             }).catch(function () {});
+
+            signals.watch('de.bmw.infotainment.hmi.hmicontext.HMIContext', 'HMI_CID', {
+                currentDisplayLanguage: function (v) {
+                    ctrl.onHmiLanguage(v, 'HMIContext');
+                }
+            }, log).then(function (sub) {
+                hmiCtxSub = sub;
+            }).catch(function () {});
+
+            signals.watch('de.bmw.infotainment.hmi.hmicontext2.HMIContext2', '1', {
+                currentDisplayLanguage: function (v) {
+                    ctrl.onHmiLanguage(v, 'HMIContext2');
+                }
+            }, log).then(function (sub) {
+                hmiCtx2Sub = sub;
+            }).catch(function () {});
+        }
+
+        function stopSub(sub) {
+            try {
+                if (sub) {
+                    if (typeof sub.shutdown === 'function') sub.shutdown();
+                    else if (typeof sub.stop === 'function') sub.stop();
+                }
+            } catch (e) {}
         }
 
         return Promise.resolve(initPromise).then(function () {
             return {
                 stop: function () {
-                    try {
-                        if (ccuSub) {
-                            if (typeof ccuSub.shutdown === 'function') ccuSub.shutdown();
-                            else if (typeof ccuSub.stop === 'function') ccuSub.stop();
-                        }
-                    } catch (e) {}
-                    try {
-                        if (vcSub) {
-                            if (typeof vcSub.shutdown === 'function') vcSub.shutdown();
-                            else if (typeof vcSub.stop === 'function') vcSub.stop();
-                        }
-                    } catch (e) {}
+                    stopSub(ccuSub);
+                    stopSub(vcSub);
+                    stopSub(hmiCtxSub);
+                    stopSub(hmiCtx2Sub);
                     try { ctrl.shutdown(); } catch (e) {}
                 }
             };

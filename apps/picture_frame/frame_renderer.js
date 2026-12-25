@@ -20,6 +20,7 @@ var zlib = require('zlib');
 var EventEmitter = require('events');
 var renderMod = require('./lib/mgu_render_client');
 var viewport = require('./viewport');
+var i18n = require('./i18n');
 
 var OP = {
     CLEAR: 1,
@@ -39,6 +40,9 @@ var PIX_SLOT_B = 2;
 var ATLAS_REG_23 = 101;
 var ATLAS_BOLD_25 = 102;
 var ATLAS_BOLD_33 = 103;
+var ATLAS_CJK_REG_23 = 111;
+var ATLAS_CJK_BOLD_25 = 112;
+var ATLAS_CJK_BOLD_33 = 113;
 
 var FADE_DURATION_MS = 420;
 var MENU_AUTO_HIDE_MS = 8500;
@@ -96,28 +100,32 @@ var PALETTE = {
 };
 
 var loadedFonts = null;
+var loadedCjkFonts = null;
+var cjkFontsChecked = false;
+
+function unpackFontSpec(id, spec) {
+    if (!spec) return null;
+    return {
+        id: id,
+        size: spec.size,
+        ascent: spec.ascent,
+        descent: spec.descent,
+        atlasW: spec.atlasW,
+        atlasH: spec.atlasH,
+        glyphs: spec.glyphs,
+        alpha: zlib.inflateSync(Buffer.from(spec.alpha, 'base64'))
+    };
+}
 
 function loadHudFonts() {
     if (loadedFonts) return loadedFonts;
     try {
         var fontPath = path.join(__dirname, 'lib', 'inter_hud.json');
         var raw = JSON.parse(fs.readFileSync(fontPath, 'utf8'));
-        var mk = function (id, spec) {
-            return {
-                id: id,
-                size: spec.size,
-                ascent: spec.ascent,
-                descent: spec.descent,
-                atlasW: spec.atlasW,
-                atlasH: spec.atlasH,
-                glyphs: spec.glyphs,
-                alpha: zlib.inflateSync(Buffer.from(spec.alpha, 'base64'))
-            };
-        };
         loadedFonts = {
-            reg: mk(ATLAS_REG_23, raw.regular23),
-            semi: mk(ATLAS_BOLD_25, raw.semibold25),
-            title: mk(ATLAS_BOLD_33, raw.semibold33)
+            reg: unpackFontSpec(ATLAS_REG_23, raw.regular23),
+            semi: unpackFontSpec(ATLAS_BOLD_25, raw.semibold25),
+            title: unpackFontSpec(ATLAS_BOLD_33, raw.semibold33)
         };
     } catch (e) {
         loadedFonts = null;
@@ -125,30 +133,72 @@ function loadHudFonts() {
     return loadedFonts;
 }
 
-function measureText(font, str, targetSize) {
+function loadCjkHudFonts() {
+    if (cjkFontsChecked) return loadedCjkFonts;
+    cjkFontsChecked = true;
+    try {
+        var cjkPath = path.join(__dirname, 'lib', 'cjk_hud.json');
+        if (!fs.existsSync(cjkPath)) return null;
+        var raw = JSON.parse(fs.readFileSync(cjkPath, 'utf8'));
+        var reg = unpackFontSpec(ATLAS_CJK_REG_23, raw.regular23);
+        var semi = unpackFontSpec(ATLAS_CJK_BOLD_25, raw.semibold25);
+        var title = raw.semibold33 ? unpackFontSpec(ATLAS_CJK_BOLD_33, raw.semibold33) : semi;
+        loadedCjkFonts = {
+            reg: reg || semi,
+            semi: semi || reg,
+            title: title || semi || reg
+        };
+    } catch (e) {
+        loadedCjkFonts = null;
+    }
+    return loadedCjkFonts;
+}
+
+function resolveGlyphForChar(font, cp, fallbacks) {
+    if (font && font.glyphs && font.glyphs[cp]) {
+        return { font: font, g: font.glyphs[cp] };
+    }
+    if (fallbacks) {
+        if (Array.isArray(fallbacks)) {
+            for (var i = 0; i < fallbacks.length; i++) {
+                var fb = fallbacks[i];
+                if (fb && fb.glyphs && fb.glyphs[cp]) {
+                    return { font: fb, g: fb.glyphs[cp] };
+                }
+            }
+        } else if (fallbacks.glyphs && fallbacks.glyphs[cp]) {
+            return { font: fallbacks, g: fallbacks.glyphs[cp] };
+        }
+    }
+    if (font && font.glyphs && font.glyphs[63]) {
+        return { font: font, g: font.glyphs[63] };
+    }
+    return null;
+}
+
+function measureText(font, str, targetSize, fallbacks) {
     if (!font || !str) return 0;
     var s = String(str);
-    var sc = targetSize / font.size;
     var w = 0;
     for (var i = 0; i < s.length; i++) {
         var cp = s.charCodeAt(i);
-        var g = font.glyphs[cp] || font.glyphs[63];
-        if (g) w += g[6] * sc;
+        var hit = resolveGlyphForChar(font, cp, fallbacks);
+        if (hit) w += hit.g[6] * (targetSize / hit.font.size);
     }
     return w;
 }
 
-function truncateText(font, str, targetSize, maxW) {
+function truncateText(font, str, targetSize, maxW, fallbacks) {
     var s = String(str || '');
     if (!font || !s || maxW <= 0) return s;
-    if (measureText(font, s, targetSize) <= maxW) return s;
+    if (measureText(font, s, targetSize, fallbacks) <= maxW) return s;
     var ell = '...';
-    var ellW = measureText(font, ell, targetSize);
+    var ellW = measureText(font, ell, targetSize, fallbacks);
     var lo = 0;
     var hi = s.length;
     while (lo < hi) {
         var mid = (lo + hi + 1) >> 1;
-        if (measureText(font, s.slice(0, mid), targetSize) + ellW <= maxW) lo = mid;
+        if (measureText(font, s.slice(0, mid), targetSize, fallbacks) + ellW <= maxW) lo = mid;
         else hi = mid - 1;
     }
     return s.slice(0, Math.max(1, lo)) + ell;
@@ -264,44 +314,71 @@ DrawBuf.prototype.image = function (id, x, y, w, h, r) {
     return this;
 };
 
-DrawBuf.prototype.text = function (font, str, x, y, size, color, align) {
+DrawBuf.prototype.text = function (font, str, x, y, size, color, align, fallbacks) {
     if (!font || !str) return this;
     var s = String(str);
-    var sc = size / font.size;
     var pen = x;
     if (align === 'center' || align === 'right') {
-        var tw = measureText(font, s, size);
+        var tw = measureText(font, s, size, fallbacks);
         pen = align === 'center' ? (x - tw * 0.5) : (x - tw);
     }
-    var head = this.n;
-    this._grow(4 + s.length * 8);
-    var i = head + 4;
-    var cnt = 0;
+    var runFontId = null;
+    var runHead = -1;
+    var runCnt = 0;
+    var curIdx = this.n;
+    var self = this;
+
+    function flushRun() {
+        if (runCnt > 0 && runHead >= 0) {
+            self.u[runHead] = OP.GLYPHS;
+            self.u[runHead + 1] = runFontId >>> 0;
+            self.u[runHead + 2] = color >>> 0;
+            self.u[runHead + 3] = runCnt >>> 0;
+            self.n = curIdx;
+        }
+        runFontId = null;
+        runHead = -1;
+        runCnt = 0;
+    }
+
     for (var k = 0; k < s.length; k++) {
         var cp = s.charCodeAt(k);
-        var g = font.glyphs[cp] || font.glyphs[63];
-        if (!g) continue;
+        var hit = resolveGlyphForChar(font, cp, fallbacks);
+        if (!hit) continue;
+        var f = hit.font;
+        var g = hit.g;
+        var sc = size / f.size;
         var gx = g[0], gy = g[1], gw = g[2], gh = g[3];
         if (gw > 0 && gh > 0) {
-            this.f[i++] = pen + g[4] * sc;
-            this.f[i++] = y + g[5] * sc;
-            this.f[i++] = gw * sc;
-            this.f[i++] = gh * sc;
-            this.f[i++] = gx;
-            this.f[i++] = gy;
-            this.f[i++] = gx + gw;
-            this.f[i++] = gy + gh;
-            cnt++;
+            if (runFontId !== f.id) {
+                flushRun();
+                this._grow(4 + 8);
+                runHead = this.n;
+                runFontId = f.id;
+                curIdx = runHead + 4;
+                runCnt = 0;
+            } else {
+                var needFromBase = (curIdx - this.n) + 8;
+                if (this.n + needFromBase > this.u.length) {
+                    var savedN = this.n;
+                    this.n = curIdx;
+                    this._grow(8);
+                    this.n = savedN;
+                }
+            }
+            this.f[curIdx++] = pen + g[4] * sc;
+            this.f[curIdx++] = y + g[5] * sc;
+            this.f[curIdx++] = gw * sc;
+            this.f[curIdx++] = gh * sc;
+            this.f[curIdx++] = gx;
+            this.f[curIdx++] = gy;
+            this.f[curIdx++] = gx + gw;
+            this.f[curIdx++] = gy + gh;
+            runCnt++;
         }
         pen += g[6] * sc;
     }
-    if (cnt > 0) {
-        this.u[head] = OP.GLYPHS;
-        this.u[head + 1] = font.id >>> 0;
-        this.u[head + 2] = color >>> 0;
-        this.u[head + 3] = cnt >>> 0;
-        this.n = i;
-    }
+    flushRun();
     return this;
 };
 
@@ -342,6 +419,8 @@ function FrameRenderer(opts) {
     this.now = opts.now || Date.now;
 
     this.fonts = loadHudFonts();
+    this.lang = i18n.normalizeActiveLang(opts.lang || 'en');
+    this.cjkFonts = this.lang === 'zh-CN' ? loadCjkHudFonts() : null;
     this.gpu = null;
     this.ready = false;
     this.info = null;
@@ -430,6 +509,9 @@ FrameRenderer.prototype.connect = function () {
             gpu.place({ x: 0, y: 0, w: self.screen.w, h: self.screen.h, scale: 1, ox: 0, oy: 0 });
             gpu.fps(60);
             self._uploadHudFonts();
+            if (self.lang === 'zh-CN') {
+                self._uploadCjkFonts();
+            }
             if (info && info.fingers) {
                 gpu.fingers(true);
             }
@@ -525,6 +607,51 @@ FrameRenderer.prototype._uploadHudFonts = function () {
         if (f && typeof this.gpu.uploadAtlas === 'function') {
             this.gpu.uploadAtlas(f.id, f.atlasW, f.atlasH, f.alpha);
         }
+    }
+};
+
+FrameRenderer.prototype._uploadCjkFonts = function () {
+    if (!this.cjkFonts) this.cjkFonts = loadCjkHudFonts();
+    if (!this.gpu || !this.ready || !this.cjkFonts) return;
+    var seen = Object.create(null);
+    var list = [this.cjkFonts.reg, this.cjkFonts.semi, this.cjkFonts.title];
+    for (var i = 0; i < list.length; i++) {
+        var f = list[i];
+        if (f && !seen[f.id] && typeof this.gpu.uploadAtlas === 'function') {
+            seen[f.id] = true;
+            this.gpu.uploadAtlas(f.id, f.atlasW, f.atlasH, f.alpha);
+        }
+    }
+};
+
+FrameRenderer.prototype._fallbacksFor = function (role) {
+    if (!this.cjkFonts) return null;
+    if (role === 'reg') {
+        return this.cjkFonts.reg !== this.cjkFonts.semi
+            ? [this.cjkFonts.reg, this.cjkFonts.semi]
+            : [this.cjkFonts.reg];
+    }
+    if (role === 'title') {
+        return [this.cjkFonts.title || this.cjkFonts.semi];
+    }
+    return [this.cjkFonts.semi || this.cjkFonts.reg];
+};
+
+FrameRenderer.prototype._t = function (key, fallback) {
+    var args = Array.prototype.slice.call(arguments, 2);
+    return i18n.tr.apply(null, [this.lang, key, fallback].concat(args));
+};
+
+FrameRenderer.prototype.setLanguage = function (lang) {
+    var next = i18n.normalizeActiveLang(lang);
+    var changed = next !== this.lang;
+    this.lang = next;
+    if (next === 'zh-CN') {
+        if (!this.cjkFonts) this.cjkFonts = loadCjkHudFonts();
+        this._uploadCjkFonts();
+    }
+    if (changed && this.shown && this.ready) {
+        this.redraw();
     }
 };
 
@@ -652,7 +779,7 @@ FrameRenderer.prototype.showViewerPhoto = function (photo, img, meta, opts) {
 
     this.viewerPhoto = {
         id: photo.id,
-        name: photo.name || 'Photo',
+        name: photo.name || this._t('hud.defaultPhoto', 'Photo'),
         w: img.w,
         h: img.h,
         view: viewport.normalizeView(photo.view, img.w, img.h, this.screen.w, this.screen.h)
@@ -726,7 +853,7 @@ FrameRenderer.prototype.showEditor = function (photo, img, draftView) {
     this._uploadPhotoToSlot(this.activeSlot, photo.id, img);
     this.editorPhoto = {
         id: photo.id,
-        name: photo.name || 'Photo',
+        name: photo.name || this._t('hud.defaultPhoto', 'Photo'),
         w: img.w,
         h: img.h
     };
@@ -824,14 +951,16 @@ FrameRenderer.prototype.close = function () {
 FrameRenderer.prototype.getViewerButtons = function () {
     var W = this.screen.w;
     var H = this.screen.h;
-    var pauseLabel = this.viewerMeta.paused ? 'Play' : 'Pause';
+    var pauseLabel = this.viewerMeta.paused
+        ? this._t('hud.play', 'Play')
+        : this._t('hud.pause', 'Pause');
     var specs = [
-        { id: 'prev', label: 'Prev', icon: 'left', w: 170 },
+        { id: 'prev', label: this._t('hud.prev', 'Prev'), icon: 'left', w: 170 },
         { id: 'pause', label: pauseLabel, w: 165, disabled: !this.viewerMeta.canPause },
-        { id: 'next', label: 'Next', icon: 'right', w: 170 },
-        { id: 'adjust', label: 'Adjust View', w: 225 },
-        { id: 'menu', label: 'Menu', w: 175 },
-        { id: 'exit', label: 'Exit', w: 150 }
+        { id: 'next', label: this._t('hud.next', 'Next'), icon: 'right', w: 170 },
+        { id: 'adjust', label: this._t('hud.adjust', 'Adjust View'), w: 225 },
+        { id: 'menu', label: this._t('hud.menu', 'Menu'), w: 175 },
+        { id: 'exit', label: this._t('hud.exit', 'Exit'), w: 150 }
     ];
     var gap = 14;
     var padX = 18;
@@ -877,11 +1006,11 @@ FrameRenderer.prototype.getEditorButtons = function () {
         { id: 'pan_up', label: '', icon: 'up', w: 80 },
         { id: 'pan_down', label: '', icon: 'down', w: 80 },
         { id: 'pan_right', label: '', icon: 'right', w: 80 },
-        { id: 'fill', label: 'Fill', w: 120, sepBefore: true },
-        { id: 'fit', label: 'Fit', w: 112 },
-        { id: 'reset', label: 'Reset', w: 126 },
-        { id: 'cancel', label: 'Cancel', w: 146, sepBefore: true },
-        { id: 'save', label: 'Save', w: 158, primary: true }
+        { id: 'fill', label: this._t('hud.fill', 'Fill'), w: 120, sepBefore: true },
+        { id: 'fit', label: this._t('hud.fit', 'Fit'), w: 112 },
+        { id: 'reset', label: this._t('hud.reset', 'Reset'), w: 126 },
+        { id: 'cancel', label: this._t('hud.cancel', 'Cancel'), w: 146, sepBefore: true },
+        { id: 'save', label: this._t('hud.save', 'Save'), w: 158, primary: true }
     ];
     var gap = 10;
     var sepGap = 16;
@@ -992,15 +1121,17 @@ FrameRenderer.prototype._drawViewer = function (d, W, H) {
     d.rstroke(topX, topY, topW, topH, 16, 1.5, borderCol);
 
     if (fonts) {
+        var semiFb = this._fallbacksFor('semi');
+        var regFb = this._fallbacksFor('reg');
         var idxTxt = this.viewerMeta.total > 0
             ? (this.viewerMeta.index + ' / ' + this.viewerMeta.total)
             : '';
         var pName = this.viewerPhoto ? this.viewerPhoto.name : '';
         var titleTxt = idxTxt ? (idxTxt + '  ·  ' + pName) : pName;
-        if (this.viewerMeta.paused) titleTxt += '  ·  Paused';
-        var clipped = truncateText(fonts.semi, titleTxt, 24, topW - 220);
-        d.text(fonts.semi, clipped, topX + 24, topY + 35, 24, COLOR_TEXT, 'left');
-        d.text(fonts.reg, 'Tap photo to hide', topX + topW - 24, topY + 34, 20, COLOR_TEXT_DIM, 'right');
+        if (this.viewerMeta.paused) titleTxt += '  ·  ' + this._t('hud.paused', 'Paused');
+        var clipped = truncateText(fonts.semi, titleTxt, 24, topW - 220, semiFb);
+        d.text(fonts.semi, clipped, topX + 24, topY + 35, 24, COLOR_TEXT, 'left', semiFb);
+        d.text(fonts.reg, this._t('hud.tapHide', 'Tap photo to hide'), topX + topW - 24, topY + 34, 20, COLOR_TEXT_DIM, 'right', regFb);
     }
 
     // Bottom glass control dock
@@ -1008,6 +1139,7 @@ FrameRenderer.prototype._drawViewer = function (d, W, H) {
     d.rrect(layout.dock.x, layout.dock.y, layout.dock.w, layout.dock.h, 22, COLOR_HUD_BG);
     d.rstroke(layout.dock.x, layout.dock.y, layout.dock.w, layout.dock.h, 22, 1.5, borderCol);
 
+    var btnSemiFb = this._fallbacksFor('semi');
     for (var i = 0; i < layout.buttons.length; i++) {
         var b = layout.buttons[i];
         var focused = (i === this.viewerFocusIdx);
@@ -1027,7 +1159,7 @@ FrameRenderer.prototype._drawViewer = function (d, W, H) {
                 drawArrowGlyph(d, 'right', b.x + b.w - 28, b.y + b.h * 0.5, 22, txtCol);
                 labelX -= 10;
             }
-            d.text(fonts.semi, b.label, labelX, b.y + b.h * 0.5 + 8, 24, txtCol, 'center');
+            d.text(fonts.semi, b.label, labelX, b.y + b.h * 0.5 + 8, 24, txtCol, 'center', btnSemiFb);
         }
     }
 };
@@ -1062,22 +1194,25 @@ FrameRenderer.prototype._drawEditor = function (d, W, H) {
     d.rrect(topX, topY, topW, topH, 16, COLOR_HUD_BG);
     d.rstroke(topX, topY, topW, topH, 16, 1.5, borderCol);
 
+    var edSemiFb = this._fallbacksFor('semi');
+    var edRegFb = this._fallbacksFor('reg');
     if (fonts && this.editorPhoto && this.editorView) {
-        var nameStr = truncateText(fonts.semi, 'Adjust View  ·  ' + this.editorPhoto.name, 24, topW * 0.34);
-        d.text(fonts.semi, nameStr, topX + 24, topY + 35, 24, COLOR_TEXT, 'left');
+        var adjPrefix = this._t('hud.adjustTitle', 'Adjust View') + '  ·  ';
+        var nameStr = truncateText(fonts.semi, adjPrefix + this.editorPhoto.name, 24, topW * 0.34, edSemiFb);
+        d.text(fonts.semi, nameStr, topX + 24, topY + 35, 24, COLOR_TEXT, 'left', edSemiFb);
 
         var desc = (this.editorLimitNote && this.now() < this.editorLimitUntil)
             ? this.editorLimitNote
-            : viewport.describeView(this.editorView, this.editorPhoto.w, this.editorPhoto.h, W, H);
-        d.text(fonts.semi, desc, W * 0.5, topY + 35, 23, COLOR_TEXT, 'center');
+            : viewport.describeView(this.editorView, this.editorPhoto.w, this.editorPhoto.h, W, H, this.lang);
+        d.text(fonts.semi, desc, W * 0.5, topY + 35, 23, COLOR_TEXT, 'center', edSemiFb);
 
         var hint = this.editorDockFocus
-            ? 'Turn knob: Pick button  ·  Press: Select  ·  Tilt Up: Frame'
+            ? this._t('hud.hintDock', 'Turn knob: Pick button  ·  Press: Select  ·  Tilt Up: Frame')
             : (this.info && this.info.fingers
-                ? 'Pinch or turn knob: Zoom  ·  Drag or tilt: Move'
-                : 'Drag or tilt: Move  ·  Turn knob or buttons: Zoom');
-        var clippedHint = truncateText(fonts.reg, hint, 20, topW * 0.36);
-        d.text(fonts.reg, clippedHint, topX + topW - 24, topY + 34, 20, COLOR_TEXT_DIM, 'right');
+                ? this._t('hud.hintFingers', 'Pinch or turn knob: Zoom  ·  Drag or tilt: Move')
+                : this._t('hud.hintDrag', 'Drag or tilt: Move  ·  Turn knob or buttons: Zoom'));
+        var clippedHint = truncateText(fonts.reg, hint, 20, topW * 0.36, edRegFb);
+        d.text(fonts.reg, clippedHint, topX + topW - 24, topY + 34, 20, COLOR_TEXT_DIM, 'right', edRegFb);
     }
 
     // Bottom glass control dock
@@ -1110,7 +1245,7 @@ FrameRenderer.prototype._drawEditor = function (d, W, H) {
         if (b.icon) {
             drawArrowGlyph(d, b.icon, b.x + b.w * 0.5, b.y + b.h * 0.5, 28, fgCol);
         } else if (fonts && b.label) {
-            d.text(fonts.semi, b.label, b.x + b.w * 0.5, b.y + b.h * 0.5 + 8, 24, fgCol, 'center');
+            d.text(fonts.semi, b.label, b.x + b.w * 0.5, b.y + b.h * 0.5 + 8, 24, fgCol, 'center', edSemiFb);
         }
     }
 };
@@ -1292,7 +1427,9 @@ FrameRenderer.prototype._handleEditorTouch = function (phase, id, x, y) {
                     this.screen.w,
                     this.screen.h
                 );
-                this._noteEditorInput(prevV, this.editorView, factor > 1 ? 'At Maximum Zoom' : 'At Minimum Zoom');
+                this._noteEditorInput(prevV, this.editorView, factor > 1
+                    ? this._t('hud.limitMaxZoom', 'At Maximum Zoom')
+                    : this._t('hud.limitMinZoom', 'At Minimum Zoom'));
                 this._flashEditorGrid();
                 this._requestRedraw();
             }
@@ -1314,7 +1451,7 @@ FrameRenderer.prototype._handleEditorTouch = function (phase, id, x, y) {
                         this.screen.w,
                         this.screen.h
                     );
-                    this._noteEditorInput(prevPan, this.editorView, 'At Photo Edge');
+                    this._noteEditorInput(prevPan, this.editorView, this._t('hud.limitEdge', 'At Photo Edge'));
                     this._flashEditorGrid();
                     this._requestRedraw();
                 }
@@ -1486,7 +1623,9 @@ FrameRenderer.prototype._handleEditorController = function (knobDelta, justPress
                 this.screen.w,
                 this.screen.h
             );
-            this._noteEditorInput(prevK, this.editorView, knobDelta > 0 ? 'At Maximum Zoom' : 'At Minimum Zoom');
+            this._noteEditorInput(prevK, this.editorView, knobDelta > 0
+                ? this._t('hud.limitMaxZoom', 'At Maximum Zoom')
+                : this._t('hud.limitMinZoom', 'At Minimum Zoom'));
             this._flashEditorGrid();
             this._requestRedraw();
         }
@@ -1534,7 +1673,7 @@ FrameRenderer.prototype._applyTiltPan = function (dir, stepPx) {
         this.screen.w,
         this.screen.h
     );
-    this._noteEditorInput(prevT, this.editorView, 'At Photo Edge');
+    this._noteEditorInput(prevT, this.editorView, this._t('hud.limitEdge', 'At Photo Edge'));
     this._flashEditorGrid();
     this._requestRedraw();
 };
@@ -1580,63 +1719,63 @@ FrameRenderer.prototype._triggerEditorAction = function (actionId) {
     var prevAct = this.editorView;
     if (actionId === 'zoom_in') {
         this.editorView = viewport.applyZoomAtPoint(this.editorView, 1.15, W * 0.5, H * 0.5, 0, 0, pw, ph, W, H);
-        this._noteEditorInput(prevAct, this.editorView, 'At Maximum Zoom');
+        this._noteEditorInput(prevAct, this.editorView, this._t('hud.limitMaxZoom', 'At Maximum Zoom'));
         this._flashEditorGrid();
         this._requestRedraw();
         return;
     }
     if (actionId === 'zoom_out') {
         this.editorView = viewport.applyZoomAtPoint(this.editorView, 1 / 1.15, W * 0.5, H * 0.5, 0, 0, pw, ph, W, H);
-        this._noteEditorInput(prevAct, this.editorView, 'At Minimum Zoom');
+        this._noteEditorInput(prevAct, this.editorView, this._t('hud.limitMinZoom', 'At Minimum Zoom'));
         this._flashEditorGrid();
         this._requestRedraw();
         return;
     }
     if (actionId === 'pan_left') {
         this.editorView = viewport.applyPanDelta(this.editorView, -64, 0, pw, ph, W, H);
-        this._noteEditorInput(prevAct, this.editorView, 'At Photo Edge');
+        this._noteEditorInput(prevAct, this.editorView, this._t('hud.limitEdge', 'At Photo Edge'));
         this._flashEditorGrid();
         this._requestRedraw();
         return;
     }
     if (actionId === 'pan_right') {
         this.editorView = viewport.applyPanDelta(this.editorView, 64, 0, pw, ph, W, H);
-        this._noteEditorInput(prevAct, this.editorView, 'At Photo Edge');
+        this._noteEditorInput(prevAct, this.editorView, this._t('hud.limitEdge', 'At Photo Edge'));
         this._flashEditorGrid();
         this._requestRedraw();
         return;
     }
     if (actionId === 'pan_up') {
         this.editorView = viewport.applyPanDelta(this.editorView, 0, -64, pw, ph, W, H);
-        this._noteEditorInput(prevAct, this.editorView, 'At Photo Edge');
+        this._noteEditorInput(prevAct, this.editorView, this._t('hud.limitEdge', 'At Photo Edge'));
         this._flashEditorGrid();
         this._requestRedraw();
         return;
     }
     if (actionId === 'pan_down') {
         this.editorView = viewport.applyPanDelta(this.editorView, 0, 64, pw, ph, W, H);
-        this._noteEditorInput(prevAct, this.editorView, 'At Photo Edge');
+        this._noteEditorInput(prevAct, this.editorView, this._t('hud.limitEdge', 'At Photo Edge'));
         this._flashEditorGrid();
         this._requestRedraw();
         return;
     }
     if (actionId === 'fill') {
         this.editorView = viewport.makeFillView(pw, ph, W, H);
-        this._noteEditorInput(prevAct, this.editorView, 'Fill Screen');
+        this._noteEditorInput(prevAct, this.editorView, this._t('hud.noteFill', 'Fill Screen'));
         this._flashEditorGrid();
         this._requestRedraw();
         return;
     }
     if (actionId === 'fit') {
         this.editorView = viewport.makeFitView(pw, ph, W, H);
-        this._noteEditorInput(prevAct, this.editorView, 'Fit Whole Photo');
+        this._noteEditorInput(prevAct, this.editorView, this._t('hud.noteFit', 'Fit Whole Photo'));
         this._flashEditorGrid();
         this._requestRedraw();
         return;
     }
     if (actionId === 'reset') {
         this.editorView = Object.assign({}, this.editorOrigView);
-        this._noteEditorInput(prevAct, this.editorView, 'Reset to Saved View');
+        this._noteEditorInput(prevAct, this.editorView, this._t('hud.noteReset', 'Reset to Saved View'));
         this._flashEditorGrid();
         this._requestRedraw();
         return;
@@ -1656,6 +1795,15 @@ module.exports = {
     DrawBuf: DrawBuf,
     PALETTE: PALETTE,
     loadHudFonts: loadHudFonts,
+    loadCjkHudFonts: loadCjkHudFonts,
+    measureText: measureText,
+    truncateText: truncateText,
     PIX_SLOT_A: PIX_SLOT_A,
-    PIX_SLOT_B: PIX_SLOT_B
+    PIX_SLOT_B: PIX_SLOT_B,
+    ATLAS_REG_23: ATLAS_REG_23,
+    ATLAS_BOLD_25: ATLAS_BOLD_25,
+    ATLAS_BOLD_33: ATLAS_BOLD_33,
+    ATLAS_CJK_REG_23: ATLAS_CJK_REG_23,
+    ATLAS_CJK_BOLD_25: ATLAS_CJK_BOLD_25,
+    ATLAS_CJK_BOLD_33: ATLAS_CJK_BOLD_33
 };

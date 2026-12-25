@@ -15,7 +15,8 @@
     "- lib/mgu_render_client.js (robertnisipeanu/mgu-store): MIT License",
     "- lib/mgu_localsend_client.js (chyiz/mgu-localsend): GPL-3.0-only",
     "- lib/jpeg_decoder.js (jpeg-js): BSD-3-Clause (Copyright (c) 2014 Eugene Ware)",
-    "- lib/inter_hud.json (Inter 4.1): SIL Open Font License 1.1"
+    "- lib/inter_hud.json (Inter 4.1): SIL Open Font License 1.1",
+    "- lib/cjk_hud.json (Noto Sans CJK SC): SIL Open Font License 1.1"
   ],
   "repoTitle": "GitHub Repository",
   "repoLink": "github.com/chyiz/mgu-apps",
@@ -33,6 +34,16 @@
     "de.bmw.infrastructure.VehicleCondition": {
       "_optional": "Stop active slideshow and transfers when the car turns off",
       "VehicleCondition": "s"
+    },
+    "de.bmw.infotainment.hmi.hmicontext.HMIContext": {
+      "_optional": "Match iDrive display language automatically",
+      "_instances": "HMI_CID",
+      "currentDisplayLanguage": "rs"
+    },
+    "de.bmw.infotainment.hmi.hmicontext2.HMIContext2": {
+      "_optional": "Match secondary iDrive display language automatically",
+      "_instances": "1",
+      "currentDisplayLanguage": "rs"
     }
   },
   "screens": [
@@ -94,7 +105,8 @@
         ["header", "SET_HDR", "Slideshow Settings"],
         ["tworow", "BTN_SET_INTERVAL", "Slide Duration", "15 seconds"],
         ["tworow", "BTN_SET_ORDER", "Startup & Playback Order", "Default Order"],
-        ["tworow", "BTN_SET_TRANSITION", "Transition", "Smooth Fade"]
+        ["tworow", "BTN_SET_TRANSITION", "Transition", "Smooth Fade"],
+        ["tworow", "BTN_SET_LANGUAGE", "Language", "Auto (iDrive)"]
       ]
     },
     {
@@ -278,6 +290,18 @@
       ]
     },
     {
+      "name": "LANGUAGE_POPUP",
+      "kind": "popUp",
+      "widget": "LT_State_PopupSmall",
+      "touchClosable": true,
+      "items": [
+        ["text", "LANG_POP_TITLE", "Language"],
+        ["popupbutton", "BTN_LANG_AUTO", "Auto (iDrive)"],
+        ["popupbutton", "BTN_LANG_EN", "English"],
+        ["popupbutton", "BTN_LANG_ZH_CN", "简体中文"]
+      ]
+    },
+    {
       "name": "CONFIRM_POPUP",
       "kind": "popUp",
       "widget": "LT_State_PopupSmall",
@@ -303,6 +327,7 @@
   "settings": [
     { "key": "cycleSec", "label": "Slide Duration", "type": "number", "default": 15, "hidden": true },
     { "key": "orderMode", "label": "Startup & Playback Order", "type": "choice", "default": "ordered", "options": [["ordered", "Default Order"], ["shuffle", "Random Start & Shuffle"], ["random_start_ordered", "Random Start, Then Ordered"]], "hidden": true },
-    { "key": "transition", "label": "Transition", "type": "choice", "default": "fade", "options": [["fade", "Smooth Fade"], ["none", "Instant"]], "hidden": true }
+    { "key": "transition", "label": "Transition", "type": "choice", "default": "fade", "options": [["fade", "Smooth Fade"], ["none", "Instant"]], "hidden": true },
+    { "key": "language", "label": "Language", "type": "choice", "default": "auto", "options": [["auto", "Auto (iDrive)"], ["en", "English"], ["zh-CN", "简体中文"]], "hidden": true }
   ]
 }

@@ -12,6 +12,8 @@
  * Strict Node 8.16.2 (ES2017): no optional chaining, no ??, no object spread.
  */
 
+var i18n = require('./i18n');
+
 var ORDER_MODES = ['ordered', 'shuffle', 'random_start_ordered'];
 var INTERVAL_CHOICES = [0, 5, 10, 15, 30, 60, 120, 300];
 
@@ -19,18 +21,20 @@ function normalizeOrderMode(mode) {
     return ORDER_MODES.indexOf(mode) >= 0 ? mode : 'ordered';
 }
 
-function formatInterval(sec) {
+function formatInterval(sec, lang) {
     var s = Number(sec) || 0;
-    if (s <= 0) return 'Off (Manual)';
-    if (s < 60) return s + ' seconds';
+    if (s <= 0) return i18n.tr(lang, 'slideshow.interval.off', 'Off (Manual)');
+    if (s < 60) return i18n.tr(lang, 'slideshow.interval.sec', '{0} seconds', s);
     var m = Math.round(s / 60);
-    return m === 1 ? '1 minute' : (m + ' minutes');
+    return m === 1
+        ? i18n.tr(lang, 'slideshow.interval.minOne', '1 minute')
+        : i18n.tr(lang, 'slideshow.interval.minMany', '{0} minutes', m);
 }
 
-function formatOrderMode(mode) {
-    if (mode === 'shuffle') return 'Random Start & Shuffle';
-    if (mode === 'random_start_ordered') return 'Random Start, Then Ordered';
-    return 'Default Order';
+function formatOrderMode(mode, lang) {
+    if (mode === 'shuffle') return i18n.tr(lang, 'slideshow.order.shuffle', 'Random Start & Shuffle');
+    if (mode === 'random_start_ordered') return i18n.tr(lang, 'slideshow.order.rstart', 'Random Start, Then Ordered');
+    return i18n.tr(lang, 'slideshow.order.ordered', 'Default Order');
 }
 
 function shuffleArray(arr, rng) {

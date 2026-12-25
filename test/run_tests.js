@@ -35,6 +35,7 @@ var slideshowMod = require(path.join(APP_DIR, 'slideshow'));
 var lsBridge = require(path.join(APP_DIR, 'localsend_bridge'));
 var rendererMod = require(path.join(APP_DIR, 'frame_renderer'));
 var uiMod = require(path.join(APP_DIR, 'ui_controller'));
+var i18n = require(path.join(APP_DIR, 'i18n'));
 var huMock = require(path.join(KIT_DIR, 'test', 'hu_mock'));
 var es2017 = require(path.join(KIT_DIR, 'tools', 'check_es2017'));
 
@@ -834,6 +835,41 @@ test('FrameRenderer uses strictly neutral monochrome palette, coalesces touch re
 
 /* ---------------- 7. End-to-End RHMI User Journey Tests ---------------- */
 
+function clickComp(hu, name) {
+    assert(typeof hu.handlers[name] === 'function', 'no click handler registered for ' + name);
+    return Promise.resolve(hu.handlers[name]({}));
+}
+function getCompText(hu, name) {
+    var c = hu.ui.comp(name);
+    return c ? (c.resolveCell('0:Text') || '') : '';
+}
+function getCompVisible(hu, name) {
+    var c = hu.ui.comp(name);
+    if (!c) return 0;
+    if (Object.prototype.hasOwnProperty.call(c.props, 'Visible')) return c.props.Visible;
+    return 1;
+}
+function attachMockResourceBundle(hu) {
+    var handles = Object.create(null);
+    hu.ui.rhmi.getResourceBundle = function () {
+        return {
+            createResourceHandles: function (uris) {
+                var out = [];
+                (uris || []).forEach(function (u) {
+                    handles[u] = 'HANDLE:' + u;
+                    out.push(handles[u]);
+                });
+                return Promise.resolve(out);
+            },
+            getResourceHandle: function (u) { return handles[u] || null; },
+            destroyResourceHandles: function (uris) {
+                (uris || []).forEach(function (u) { delete handles[u]; });
+                return Promise.resolve();
+            }
+        };
+    };
+}
+
 test('full RHMI user journey: Home -> Photos (always visible) -> LocalSend notices -> USB & LocalSend import -> Reorder -> Crop -> Frame -> Direct re-launch', function () {
     // First ensure built uiDescription exists for hu_mock
     var buildRes = cp.spawnSync('python3', [path.join(REPO_ROOT, 'scripts', 'build_app.py'), '--omit-sdk', 'picture_frame'], {
@@ -846,41 +882,6 @@ test('full RHMI user journey: Home -> Photos (always visible) -> LocalSend notic
     var dataDir = makeTempDir('pf-e2e-data-');
     var usbDir = makeTempDir('pf-e2e-usb-');
     var tmpStage = makeTempDir('pf-e2e-stage-');
-
-    function clickComp(hu, name) {
-        assert(typeof hu.handlers[name] === 'function', 'no click handler registered for ' + name);
-        return Promise.resolve(hu.handlers[name]({}));
-    }
-    function getCompText(hu, name) {
-        var c = hu.ui.comp(name);
-        return c ? (c.resolveCell('0:Text') || '') : '';
-    }
-    function getCompVisible(hu, name) {
-        var c = hu.ui.comp(name);
-        if (!c) return 0;
-        if (Object.prototype.hasOwnProperty.call(c.props, 'Visible')) return c.props.Visible;
-        return 1;
-    }
-    function attachMockResourceBundle(hu) {
-        var handles = Object.create(null);
-        hu.ui.rhmi.getResourceBundle = function () {
-            return {
-                createResourceHandles: function (uris) {
-                    var out = [];
-                    (uris || []).forEach(function (u) {
-                        handles[u] = 'HANDLE:' + u;
-                        out.push(handles[u]);
-                    });
-                    return Promise.resolve(out);
-                },
-                getResourceHandle: function (u) { return handles[u] || null; },
-                destroyResourceHandles: function (uris) {
-                    (uris || []).forEach(function (u) { delete handles[u]; });
-                    return Promise.resolve();
-                }
-            };
-        };
-    }
 
     function cleanup() {
         rmrf(dataDir);
@@ -1390,16 +1391,22 @@ test('staged app.js boots cleanly via hu_mock, watches FrontCCU & VehicleConditi
         assert.strictEqual(hu.entryState, 'HOME', 'empty album boots with HOME entry state');
         assert.strictEqual(hu.ctx.signals.watching('de.bmw.infotainment.controlelements.FrontCCU'), 1);
         assert.strictEqual(hu.ctx.signals.watching('de.bmw.infrastructure.VehicleCondition'), 1);
-        // Feed sleep condition and rotary tick without throwing
+        assert.strictEqual(hu.ctx.signals.watching('de.bmw.infotainment.hmi.hmicontext.HMIContext'), 1);
+        assert.strictEqual(hu.ctx.signals.watching('de.bmw.infotainment.hmi.hmicontext2.HMIContext2'), 1);
+        // Feed sleep condition, rotary tick, and HMI display language without throwing
         hu.feed('de.bmw.infrastructure.VehicleCondition', 'VehicleCondition', { statusConditionVehicle: 2 });
         hu.feed('de.bmw.infotainment.controlelements.FrontCCU', 'statusRotaryEncoderState', {
             frontRotaryEncoderOperation: 100,
             frontRotaryEncoderPushButton: 0
         });
+        hu.feed('de.bmw.infotainment.hmi.hmicontext.HMIContext', 'currentDisplayLanguage', 'CHINESISCH_SIMPLE');
+        hu.feed('de.bmw.infotainment.hmi.hmicontext2.HMIContext2', 'currentDisplayLanguage', 255);
         assert(hu.ctx._startResult && typeof hu.ctx._startResult.stop === 'function');
         hu.ctx._startResult.stop();
         assert.strictEqual(hu.ctx.signals.watching('de.bmw.infotainment.controlelements.FrontCCU'), 0);
         assert.strictEqual(hu.ctx.signals.watching('de.bmw.infrastructure.VehicleCondition'), 0);
+        assert.strictEqual(hu.ctx.signals.watching('de.bmw.infotainment.hmi.hmicontext.HMIContext'), 0);
+        assert.strictEqual(hu.ctx.signals.watching('de.bmw.infotainment.hmi.hmicontext2.HMIContext2'), 0);
         cleanup();
     }, function (err) {
         cleanup();
@@ -1418,7 +1425,12 @@ test('built MGU Store .tgz package is valid, omits oap-sdk, and passes Node 8.16
     assert(listing.every(function (l) { return l.indexOf('node_modules/oap-sdk') < 0; }), 'oap-sdk must not be bundled');
     assert(listing.indexOf('package/package.json') >= 0);
     assert(listing.indexOf('package/javascript/app.js') >= 0);
+    assert(listing.indexOf('package/javascript/i18n.js') >= 0);
+    assert(listing.indexOf('package/javascript/locales/zh-CN.json') >= 0);
     assert(listing.indexOf('package/javascript/lib/inter_hud.json') >= 0);
+    assert(listing.indexOf('package/javascript/lib/cjk_hud.json') >= 0);
+    assert(listing.indexOf('package/rhmiData/variantGroups/Common/texts/zh_CN.json') >= 0);
+    assert(listing.indexOf('package/rhmiData/variantGroups/Common/texts/zh_yue_Hans_CN.json') >= 0);
     assert(listing.indexOf('package/rhmiData/variantGroups/Common/images/picture_frame_icon.png') >= 0);
 
     var pkg = JSON.parse(cp.execFileSync('tar', ['-xOzf', tgz, 'package/package.json'], { encoding: 'utf8' }));
@@ -1434,6 +1446,317 @@ test('built MGU Store .tgz package is valid, omits oap-sdk, and passes Node 8.16
         var errs = es2017.checkSource(src, jsFiles[i]);
         assert.strictEqual(errs.length, 0, 'ES2017 check failed for ' + jsFiles[i] + ': ' + errs.join('; '));
     }
+});
+
+/* ---------------- 10. Simplified Chinese (zh-CN) i18n & CJK HUD Tests ---------------- */
+
+test('zh-CN locale completeness, compiled RHMI bundles, and language resolution priority', function () {
+    var stageTextsDir = path.join(REPO_ROOT, 'dist', 'picture_frame', 'source', 'rhmiData', 'variantGroups', 'Common', 'texts');
+    var enBundle = JSON.parse(fs.readFileSync(path.join(stageTextsDir, 'en_GB.json'), 'utf8'));
+    var zhBundle = JSON.parse(fs.readFileSync(path.join(stageTextsDir, 'zh_CN.json'), 'utf8'));
+    var yueBundle = JSON.parse(fs.readFileSync(path.join(stageTextsDir, 'zh_yue_Hans_CN.json'), 'utf8'));
+    var zhCat = i18n.loadLocaleCatalog('zh-CN');
+
+    assert(Object.keys(enBundle).length < 1024, 'RHMI string bundle must stay well under 1024');
+    assert.deepStrictEqual(zhBundle, yueBundle, 'zh_CN.json and zh_yue_Hans_CN.json must match');
+
+    var missingRhmi = [];
+    Object.keys(enBundle).forEach(function (sid) {
+        if (sid.indexOf('SID_CN_DYNAMIC_') === 0) return;
+        var enVal = enBundle[sid];
+        if (!enVal) return;
+        if (!Object.prototype.hasOwnProperty.call(zhCat.rhmi, enVal)) {
+            missingRhmi.push(sid + '=' + enVal);
+        } else {
+            assert.strictEqual(zhBundle[sid], zhCat.rhmi[enVal], 'compiled zh_CN.json mismatch for ' + sid);
+        }
+    });
+    assert.deepStrictEqual(missingRhmi, [], 'every static RHMI string must be translated in locales/zh-CN.json');
+
+    // parseHmiLanguage: enums, numbers, objects, ISO tags, invalid sentinels
+    assert.strictEqual(i18n.parseHmiLanguage(11).appLang, 'zh-CN');
+    assert.strictEqual(i18n.parseHmiLanguage(26).appLang, 'zh-CN');
+    assert.strictEqual(i18n.parseHmiLanguage('CHINESISCH_SIMPLE').appLang, 'zh-CN');
+    assert.strictEqual(i18n.parseHmiLanguage('KANTONESISCH_SIMPLE').appLang, 'zh-CN');
+    assert.strictEqual(i18n.parseHmiLanguage({ currentDisplayLanguage: 11 }).appLang, 'zh-CN');
+    assert.strictEqual(i18n.parseHmiLanguage('zh_CN').appLang, 'zh-CN');
+    assert.strictEqual(i18n.parseHmiLanguage('zh_yue_Hans_CN').appLang, 'zh-CN');
+    assert.strictEqual(i18n.parseHmiLanguage('en_US').appLang, 'en');
+    assert.strictEqual(i18n.parseHmiLanguage('zh_TW').appLang, 'en');
+    assert.strictEqual(i18n.parseHmiLanguage(0).valid, false);
+    assert.strictEqual(i18n.parseHmiLanguage(255).valid, false);
+    assert.strictEqual(i18n.parseHmiLanguage('SIGNAL_UNGUELTIG').valid, false);
+
+    // parseCliLanguage
+    var cliZh = i18n.parseCliLanguage(['node', 'app.js', '--currentLanguage', 'zh_CN']);
+    assert(cliZh && cliZh.valid && cliZh.appLang === 'zh-CN' && cliZh.source === 'cli');
+    var cliYue = i18n.parseCliLanguage(['node', 'app.js', '--currentLanguage=zh_yue_Hans_CN']);
+    assert(cliYue && cliYue.valid && cliYue.appLang === 'zh-CN');
+    var cliEn = i18n.parseCliLanguage(['node', 'app.js', '--currentLanguage', 'en_US']);
+    assert(cliEn && cliEn.valid && cliEn.appLang === 'en');
+    assert.strictEqual(i18n.parseCliLanguage(['node', 'app.js']), null);
+
+    // Priority: manual override > live valid HMIContext > CLI --currentLanguage > 'en'
+    var hmiZh = i18n.parseHmiLanguage('CHINESISCH_SIMPLE');
+    var hmiEn = i18n.parseHmiLanguage('ENGLISCH__US');
+    var hmiBad = i18n.parseHmiLanguage(255);
+    assert.strictEqual(i18n.resolveLanguage('auto', hmiZh, cliEn), 'zh-CN', 'live HMIContext beats CLI');
+    assert.strictEqual(i18n.resolveLanguage('auto', hmiEn, cliZh), 'en', 'live valid HMIContext en beats CLI zh');
+    assert.strictEqual(i18n.resolveLanguage('auto', hmiBad, cliZh), 'zh-CN', 'invalid HMI falls back to CLI');
+    assert.strictEqual(i18n.resolveLanguage('auto', null, cliZh), 'zh-CN', 'CLI used when no HMIContext');
+    assert.strictEqual(i18n.resolveLanguage('auto', null, null), 'en', 'default fallback is en');
+    assert.strictEqual(i18n.resolveLanguage('zh-CN', hmiEn, cliEn), 'zh-CN', 'manual zh-CN overrides auto');
+    assert.strictEqual(i18n.resolveLanguage('en', hmiZh, cliZh), 'en', 'manual en overrides auto');
+
+    // Localized runtime formatters
+    assert.strictEqual(slideshowMod.formatInterval(0, 'zh-CN'), '关闭（手动切换）');
+    assert.strictEqual(slideshowMod.formatInterval(15, 'zh-CN'), '15 秒');
+    assert.strictEqual(slideshowMod.formatInterval(60, 'zh-CN'), '1 分钟');
+    assert.strictEqual(slideshowMod.formatOrderMode('shuffle', 'zh-CN'), '随机起始并随机播放');
+    assert.strictEqual(viewport.describeView({ zoom: 1.0, cx: 0.5, cy: 0.5 }, 1600, 1200, 1920, 720, 'zh-CN'), '铺满屏幕 · 居中');
+    assert.strictEqual(viewport.describeView({ zoom: 1.5, cx: 0.4, cy: 0.5 }, 1600, 1200, 1920, 720, 'zh-CN'), '缩放 150% · 自定义位置');
+    assert(lsBridge.friendlyReceiveError({ status: 409 }, 'zh-CN').indexOf('传输') >= 0);
+});
+
+test('CJK HUD glyph atlas is compact, covers 100% of HUD Chinese strings, and renders mixed Latin+CJK cleanly', function () {
+    var cjkPath = path.join(APP_DIR, 'lib', 'cjk_hud.json');
+    var stat = fs.statSync(cjkPath);
+    assert(stat.size < 40 * 1024, 'cjk_hud.json must stay under 40 KB (got ' + stat.size + ' B)');
+
+    var fonts = rendererMod.loadHudFonts();
+    var cjk = rendererMod.loadCjkHudFonts();
+    assert(fonts && fonts.reg && fonts.semi, 'Latin HUD fonts must load');
+    assert(cjk && cjk.reg && cjk.semi, 'CJK HUD fonts must load');
+    assert(cjk.reg.atlasW <= 1024 && cjk.semi.atlasW <= 1024, 'atlas width must be <= 1024');
+    assert.strictEqual(cjk.reg.alpha.length, cjk.reg.atlasW * cjk.reg.atlasH);
+    assert.strictEqual(cjk.semi.alpha.length, cjk.semi.atlasW * cjk.semi.atlasH);
+
+    // Every non-ASCII char in every hud.* and view.* zh-CN string must exist in cjk.semi;
+    // every non-ASCII char in reg hint strings must exist in cjk.reg.
+    var zhCat = i18n.loadLocaleCatalog('zh-CN');
+    var regKeys = ['hud.tapHide', 'hud.hintDock', 'hud.hintFingers', 'hud.hintDrag'];
+    var missingSemi = [];
+    var missingReg = [];
+    Object.keys(zhCat.runtime).forEach(function (k) {
+        if (k.indexOf('hud.') !== 0 && k.indexOf('view.') !== 0) return;
+        var val = String(zhCat.runtime[k]);
+        for (var i = 0; i < val.length; i++) {
+            var cp = val.charCodeAt(i);
+            if (cp <= 127) continue;
+            if (!cjk.semi.glyphs[cp]) missingSemi.push(k + ':' + val[i]);
+            if (regKeys.indexOf(k) >= 0 && !cjk.reg.glyphs[cp]) missingReg.push(k + ':' + val[i]);
+        }
+    });
+    assert.deepStrictEqual(missingSemi, [], 'cjk.semi missing glyphs');
+    assert.deepStrictEqual(missingReg, [], 'cjk.reg missing glyphs');
+
+    // Verify DrawBuf emits multi-atlas OP.GLYPHS for mixed Latin + CJK and tolerates missing rare CJK gracefully
+    var d = new rendererMod.DrawBuf();
+    var mixed = '1 / 5  ·  IMG_001.jpg  ·  已暂停';
+    var wMixed = rendererMod.measureText(fonts.semi, mixed, 24, [cjk.semi]);
+    assert(wMixed > 150, 'mixed text width should be positive');
+    d.text(fonts.semi, mixed, 400, 50, 24, 0xffffffff, 'center', [cjk.semi]);
+    var words = d.words();
+    var atlasIdsSeen = Object.create(null);
+    var idx = 0;
+    while (idx < words.length) {
+        var op = words[idx];
+        assert.strictEqual(op, 11, 'expected OP.GLYPHS');
+        var aid = words[idx + 1];
+        var cnt = words[idx + 3];
+        atlasIdsSeen[aid] = (atlasIdsSeen[aid] || 0) + cnt;
+        idx += 4 + cnt * 8;
+    }
+    assert(atlasIdsSeen[rendererMod.ATLAS_BOLD_25] > 0, 'expected Latin atlas glyphs');
+    assert(atlasIdsSeen[rendererMod.ATLAS_CJK_BOLD_25] === 3, 'expected 3 CJK glyphs for 已暂停');
+
+    // Missing rare glyph fallback (e.g. arbitrary user filename) must never throw
+    var dRare = new rendererMod.DrawBuf();
+    dRare.text(fonts.semi, '调整画面  ·  外滩夜景.jpg', 20, 40, 24, 0xffffffff, 'left', [cjk.semi]);
+    assert(dRare.words().length > 0);
+    var clipped = rendererMod.truncateText(fonts.semi, '调整画面  ·  very_long_photo_filename_2026.jpg', 24, 220, [cjk.semi]);
+    assert(clipped.endsWith('...'));
+
+    // FrameRenderer live language switch uploads CJK atlases & switches HUD button labels immediately
+    var FakeRC = createFakeRenderClientClass();
+    var renderer = new rendererMod.FrameRenderer({ RenderClient: FakeRC, lang: 'en' });
+    renderer.connect();
+    return new Promise(function (res) { setImmediate(res); }).then(function () {
+        var rc = FakeRC.instances[FakeRC.instances.length - 1];
+        assert(rc.atlases[rendererMod.ATLAS_REG_23], 'Latin atlas uploaded on ready');
+        assert(!rc.atlases[rendererMod.ATLAS_CJK_BOLD_25], 'CJK atlas not uploaded while in English');
+
+        var img = { w: 1600, h: 1200, rgba: Buffer.alloc(1600 * 1200 * 4) };
+        renderer.showViewerPhoto({ id: 'p1', name: 'sunset.jpg', view: { zoom: 1, cx: 0.5, cy: 0.5 } }, img, { index: 1, total: 2, paused: false, canPause: true });
+        renderer.setViewerMenuOpen(true);
+        assert.strictEqual(renderer.getViewerButtons().buttons[3].label, 'Adjust View');
+
+        var framesBefore = rc.frames.length;
+        renderer.setLanguage('zh-CN');
+        assert(rc.atlases[rendererMod.ATLAS_CJK_REG_23], 'CJK reg atlas uploaded on live switch to zh-CN');
+        assert(rc.atlases[rendererMod.ATLAS_CJK_BOLD_25], 'CJK semi atlas uploaded on live switch to zh-CN');
+        assert(rc.frames.length > framesBefore, 'live language switch must immediately redraw visible HUD');
+        assert.strictEqual(renderer.getViewerButtons().buttons[0].label, '上一张');
+        assert.strictEqual(renderer.getViewerButtons().buttons[3].label, '调整画面');
+        assert.strictEqual(renderer.getEditorButtons().buttons[6].label, '铺满');
+        assert.strictEqual(renderer.getEditorButtons().buttons[7].label, '完整');
+        assert.strictEqual(renderer.getEditorButtons().buttons[10].label, '保存');
+
+        renderer.setLanguage('en');
+        assert.strictEqual(renderer.getViewerButtons().buttons[3].label, 'Adjust View');
+        renderer.close();
+    });
+});
+
+test('live in-app Language switching, --currentLanguage / HMIContext detection, and HmiText UTF-8 safety', function () {
+    var stageDir = path.join(REPO_ROOT, 'dist', 'picture_frame');
+    var dataDir = makeTempDir('pf-i18n-data-');
+    var usbDir = makeTempDir('pf-i18n-usb-');
+    var tmpStage = makeTempDir('pf-i18n-tmp-');
+    function cleanup() { rmrf(dataDir); rmrf(usbDir); rmrf(tmpStage); }
+
+    var driveDir = path.join(usbDir, 'USB1');
+    fs.mkdirSync(driveDir);
+    fs.writeFileSync(path.join(driveDir, 'car.png'), makeTestPng(320, 240, function () { return [120, 180, 220, 255]; }));
+
+    var hu = huMock.headUnit(stageDir, { dataDir: dataDir });
+    attachMockResourceBundle(hu);
+    // Wire real kit/hmi_text.js into hu.ui so we verify real UTF-8 StringId slot allocation!
+    var hmiTextMod = require(path.join(KIT_DIR, 'runtime', 'hmi_text'));
+    var realHmiText = new hmiTextMod.HmiText();
+    var nonAsciiRawTextWrites = [];
+    var origText = hu.ui.text;
+    var origCells = hu.ui.cells;
+    hu.ui.text = function (name, txt, row, cell) {
+        var c = hu.ui.comp(name);
+        return c ? realHmiText.set(c, name, row || 0, cell || 'Text', txt) : origText(name, txt, row, cell);
+    };
+    hu.ui.cells = function (name, row, obj) {
+        var c = hu.ui.comp(name);
+        if (!c) return origCells(name, row, obj);
+        return Promise.all(Object.keys(obj).map(function (k) {
+            return realHmiText.set(c, name, row, k, obj[k]);
+        }));
+    };
+    // Spy on setValue across all components to assert zero raw non-ASCII 'Text' writes
+    Object.keys(hu.bundle.strings); // ensure bundle loaded
+    var uiDesc = JSON.parse(fs.readFileSync(path.join(stageDir, 'source', 'rhmiData', 'uiDescriptions', 'ID7', 'uiDescription.json'), 'utf8'));
+    Object.keys(uiDesc.containers).forEach(function (cid) {
+        var cont = uiDesc.containers[cid];
+        var comps = cont.components || {};
+        Object.keys(comps).forEach(function (compId) {
+            var comp = hu.ui.comp(comps[compId].name);
+            if (!comp || comp._utf8Spied) return;
+            comp._utf8Spied = true;
+            var origSetVal = comp.setValue;
+            comp.setValue = function (a, b, c, d) {
+                var val = d !== undefined ? c : b;
+                var type = d !== undefined ? d : c;
+                if (type === 'Text' && /[^\x20-\x7e]/.test(String(val == null ? '' : val))) {
+                    nonAsciiRawTextWrites.push(comp.getName() + ':' + val);
+                }
+                return origSetVal.apply(comp, arguments);
+            };
+        });
+    });
+
+    var FakeRC = createFakeRenderClientClass();
+    var renderer = new rendererMod.FrameRenderer({ RenderClient: FakeRC, lang: 'zh-CN' });
+    renderer.connect();
+
+    var album = new albumMod.AlbumStore({ dataDir: dataDir });
+    var usb = new usbMod.UsbBrowser({ usbRoot: usbDir });
+    var cliZh = i18n.parseCliLanguage(['node', 'app.js', '--currentLanguage', 'zh_CN']);
+    var ctrl = new uiMod.PictureFrameController({
+        ui: hu.ui,
+        settings: hu.ctx.settings,
+        album: album,
+        usb: usb,
+        renderer: renderer,
+        cliLang: cliZh,
+        probeLocalSend: function () { return Promise.resolve({ status: 'not_installed', available: false }); },
+        dataDir: dataDir,
+        tmpStageDir: tmpStage,
+        rhmiTextsDir: path.join(stageDir, 'source', 'rhmiData', 'variantGroups', 'Common', 'texts'),
+        showDelayMs: 0
+    });
+
+    return Promise.resolve(ctrl.init()).then(function () {
+        // 1. Auto mode with --currentLanguage zh_CN starts in zh-CN
+        assert.strictEqual(ctrl.getActiveLanguage(), 'zh-CN');
+        assert.strictEqual(renderer.lang, 'zh-CN');
+        assert.strictEqual(hu.ui.comp('HOME_HDR').resolveCell('0:Text'), '欢迎使用数码相框');
+        assert.strictEqual(hu.ui.comp('BTN_HOME_EXIT').resolveCell('0:Text'), '退出数码相框');
+        assert.strictEqual(hu.ui.comp('BTN_SET_LANGUAGE').resolveCell('0:Text1stRow'), '界面语言');
+        assert.strictEqual(hu.ui.comp('BTN_SET_LANGUAGE').resolveCell('0:Text2ndRow'), '自动（跟随车机）');
+        assert.strictEqual(hu.bundle.strings.SID_PICTURE_FRAME_SETTINGS_TITLE, '幻灯片设置');
+
+        // 2. Open SETTINGS -> Language -> switch live to English
+        return ctrl.openSettings();
+    }).then(function () {
+        return clickComp(hu, 'BTN_SET_LANGUAGE');
+    }).then(function () {
+        assert.strictEqual(hu.ui.isVisible('LANGUAGE_POPUP'), true);
+        return clickComp(hu, 'BTN_LANG_EN');
+    }).then(function () {
+        assert.strictEqual(hu.ui.isVisible('LANGUAGE_POPUP'), false);
+        assert.strictEqual(hu.ctx.settings.get('language'), 'en');
+        assert.strictEqual(ctrl.getActiveLanguage(), 'en');
+        assert.strictEqual(renderer.lang, 'en');
+        assert.strictEqual(hu.ui.comp('HOME_HDR').resolveCell('0:Text'), 'Welcome to Picture Frame');
+        assert.strictEqual(hu.ui.comp('BTN_HOME_EXIT').resolveCell('0:Text'), 'Exit Picture Frame');
+        assert.strictEqual(hu.ui.comp('BTN_SET_LANGUAGE').resolveCell('0:Text2ndRow'), 'English');
+        assert.strictEqual(hu.bundle.strings.SID_PICTURE_FRAME_SETTINGS_TITLE, 'Slideshow');
+
+        // 3. Switch live to Simplified Chinese manually
+        return clickComp(hu, 'BTN_SET_LANGUAGE');
+    }).then(function () {
+        return clickComp(hu, 'BTN_LANG_ZH_CN');
+    }).then(function () {
+        assert.strictEqual(hu.ctx.settings.get('language'), 'zh-CN');
+        assert.strictEqual(ctrl.getActiveLanguage(), 'zh-CN');
+        assert.strictEqual(renderer.lang, 'zh-CN');
+        assert.strictEqual(hu.ui.comp('BTN_SET_LANGUAGE').resolveCell('0:Text2ndRow'), '简体中文');
+        assert.strictEqual(hu.ui.comp('BTN_HOME_EXIT').resolveCell('0:Text'), '退出数码相框');
+
+        // 4. Switch back to Auto -> live HMIContext overrides CLI, invalid HMIContext2 ignored
+        return clickComp(hu, 'BTN_SET_LANGUAGE');
+    }).then(function () {
+        return clickComp(hu, 'BTN_LANG_AUTO');
+    }).then(function () {
+        assert.strictEqual(ctrl.getActiveLanguage(), 'zh-CN', 'auto falls back to CLI zh_CN');
+        return ctrl.onHmiLanguage('ENGLISCH__US', 'HMIContext');
+    }).then(function () {
+        assert.strictEqual(ctrl.getActiveLanguage(), 'en', 'live HMIContext English overrides CLI zh_CN');
+        return ctrl.onHmiLanguage(11, 'HMIContext');
+    }).then(function () {
+        assert.strictEqual(ctrl.getActiveLanguage(), 'zh-CN', 'live HMIContext 11 switches to zh-CN');
+        return ctrl.onHmiLanguage(255, 'HMIContext2');
+    }).then(function () {
+        assert.strictEqual(ctrl.getActiveLanguage(), 'zh-CN', 'invalid HMIContext2 must not clobber valid zh-CN');
+
+        // 5. Visit major screens in zh-CN to verify dynamic HmiText slot budget & zero raw non-ASCII Text writes
+        return ctrl.openUsbBrowser().then(function () {
+            return clickComp(hu, 'BTN_USB_IMPORT_ALL');
+        }).then(function () {
+            return clickComp(hu, 'BTN_NTC_OK');
+        }).then(function () {
+            return ctrl.openPhotos();
+        }).then(function () {
+            return ctrl.openAbout();
+        }).then(function () {
+            return ctrl.openLocalSend();
+        }).then(function () {
+            assert.strictEqual(nonAsciiRawTextWrites.length, 0, 'no raw non-ASCII Text writes allowed: ' + nonAsciiRawTextWrites.join(', '));
+            assert(realHmiText.slots.size < 100, 'dynamic HmiText slots must stay well under 128 (used ' + realHmiText.slots.size + ')');
+            ctrl.shutdown();
+            cleanup();
+        });
+    }).catch(function (err) {
+        try { ctrl.shutdown(); } catch (e) {}
+        cleanup();
+        throw err;
+    });
 });
 
 /* ---------------- Runner ---------------- */

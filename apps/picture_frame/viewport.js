@@ -11,6 +11,8 @@
  * Strict Node 8.16.2 (ES2017): no optional chaining, no ??, no object spread.
  */
 
+var i18n = require('./i18n');
+
 var DEFAULT_VP_W = 1920;
 var DEFAULT_VP_H = 720;
 var MAX_ZOOM = 4.0;
@@ -175,17 +177,20 @@ function makeFitView(imgW, imgH, vpW, vpH) {
     return normalizeView({ zoom: fz, cx: 0.5, cy: 0.5 }, imgW, imgH, vpW, vpH);
 }
 
-function describeView(view, imgW, imgH, vpW, vpH) {
+function describeView(view, imgW, imgH, vpW, vpH, lang) {
     var rect = computeDrawRect(view, imgW, imgH, vpW, vpH);
     var pct = Math.round(rect.zoom * 100);
     if (rect.isFit && rect.fitZoom < 0.98) {
-        return 'Fit Whole Photo';
+        return i18n.tr(lang, 'view.fitWhole', 'Fit Whole Photo');
     }
-    var pos = (Math.abs(rect.cx - 0.5) < 0.03 && Math.abs(rect.cy - 0.5) < 0.03) ? 'Centered' : 'Custom Position';
+    var centered = (Math.abs(rect.cx - 0.5) < 0.03 && Math.abs(rect.cy - 0.5) < 0.03);
+    var pos = centered
+        ? i18n.tr(lang, 'view.centered', 'Centered')
+        : i18n.tr(lang, 'view.customPos', 'Custom Position');
     if (rect.isCover) {
-        return 'Fill Screen · ' + pos;
+        return i18n.tr(lang, 'view.fillWithPos', 'Fill Screen · {0}', pos);
     }
-    return 'Zoom ' + pct + '% · ' + pos;
+    return i18n.tr(lang, 'view.zoomWithPos', 'Zoom {0}% · {1}', pct, pos);
 }
 
 module.exports = {

@@ -14,6 +14,7 @@ var fs = require('fs');
 var EventEmitter = require('events');
 var localsend = require('./lib/mgu_localsend_client');
 var codec = require('./image_codec');
+var i18n = require('./i18n');
 
 var MIN_REQUIRED_VERSION = '0.2.3';
 var STORE_REPO = 'chyiz/mgu-apps';
@@ -42,27 +43,61 @@ function compareSemver(a, b) {
     return 0;
 }
 
-function friendlyReceiveError(err) {
+function friendlyReceiveError(err, lang) {
     if (err && err.status === 409) {
-        return 'Another transfer is already in progress. Wait for it to finish and try again.';
+        return i18n.tr(lang, 'ls.err.busy', 'Another transfer is already in progress. Wait for it to finish and try again.');
     }
     var raw = err && err.message ? String(err.message) : String(err || '');
-    if (!raw) return 'Could not start receiving photos. Please try again.';
+    if (!raw) return i18n.tr(lang, 'ls.err.startFailed', 'Could not start receiving photos. Please try again.');
     if (/CarPlay|Wi-Fi|wifi/i.test(raw)) {
-        return 'Connect your phone to Wireless CarPlay or the car Wi-Fi first.';
+        return i18n.tr(lang, 'ls.err.wifi', 'Connect your phone to Wireless CarPlay or the car Wi-Fi first.');
     }
-    if (/Declined/i.test(raw)) return 'Transfer was declined.';
-    if (/cancelled|canceled/i.test(raw)) return 'Transfer cancelled.';
+    if (/Declined/i.test(raw)) return i18n.tr(lang, 'ls.err.declined', 'Transfer was declined.');
+    if (/cancelled|canceled/i.test(raw)) return i18n.tr(lang, 'ls.err.cancelled', 'Transfer cancelled.');
     if (/currently in progress|another transfer/i.test(raw)) {
-        return 'Another transfer is already in progress. Wait for it to finish and try again.';
+        return i18n.tr(lang, 'ls.err.busy', 'Another transfer is already in progress. Wait for it to finish and try again.');
     }
     if (/storage|space|ENOSPC/i.test(raw)) {
-        return 'Not enough storage space available. Remove some photos and try again.';
+        return i18n.tr(lang, 'ls.err.noSpace', 'Not enough storage space available. Remove some photos and try again.');
     }
     if (/ENOENT|ECONNREFUSED|not running|timed out|timeout|closed/i.test(raw)) {
-        return 'LocalSend service is not available. Install MGU LocalSend Service from ' + STORE_REPO + ' in MGU Store.';
+        return i18n.tr(lang, 'ls.err.notAvail', 'LocalSend service is not available. Install MGU LocalSend Service from {0} in MGU Store.', STORE_REPO);
     }
-    return 'Could not complete the photo transfer. Please try again.';
+    return i18n.tr(lang, 'ls.err.generic', 'Could not complete the photo transfer. Please try again.');
+}
+
+function formatProbeNotice(probe, lang) {
+    if (!probe || probe.status === 'not_installed') {
+        if (probe && probe.reason === 'not_responding') {
+            return {
+                title: i18n.tr(lang, 'ls.notAvail.title', 'LocalSend Service Not Available'),
+                message: i18n.tr(lang, 'ls.notResp.msg', 'LocalSend service is not responding. Install or repair MGU LocalSend Service (v{0} or newer) from {1} in MGU Store.', MIN_REQUIRED_VERSION, STORE_REPO)
+            };
+        }
+        if (probe && probe.reason === 'unreachable') {
+            return {
+                title: i18n.tr(lang, 'ls.notAvail.title', 'LocalSend Service Not Available'),
+                message: i18n.tr(lang, 'ls.notAvail.msg', 'LocalSend service is not available on this car. Install MGU LocalSend Service (v{0} or newer) from {1} in MGU Store to receive photos wirelessly.', MIN_REQUIRED_VERSION, STORE_REPO)
+            };
+        }
+        return {
+            title: i18n.tr(lang, 'ls.notInstalled.title', 'LocalSend Service Not Installed'),
+            message: i18n.tr(lang, 'ls.notInstalled.msg', 'LocalSend is not installed on this car. Install MGU LocalSend Service (v{0} or newer) from {1} in MGU Store to send photos wirelessly.', MIN_REQUIRED_VERSION, STORE_REPO)
+        };
+    }
+    if (probe.status === 'upgrade_required') {
+        var shownVer = probe.installedVersion
+            ? ('v' + probe.installedVersion)
+            : i18n.tr(lang, 'ls.upgrade.olderVer', 'an older version');
+        return {
+            title: i18n.tr(lang, 'ls.upgrade.title', 'LocalSend Update Required'),
+            message: i18n.tr(lang, 'ls.upgrade.msg', 'Your installed LocalSend service ({0}) needs an update to receive photos in Picture Frame. Update MGU LocalSend Service to v{1} or newer from {2} in MGU Store.', shownVer, MIN_REQUIRED_VERSION, STORE_REPO)
+        };
+    }
+    return {
+        title: (probe && probe.title) || i18n.tr(lang, 'ls.notAvail.title', 'LocalSend Service Not Available'),
+        message: (probe && probe.message) || i18n.tr(lang, 'ls.notAvail.msg', 'LocalSend service is not available on this car. Install MGU LocalSend Service (v{0} or newer) from {1} in MGU Store to receive photos wirelessly.', MIN_REQUIRED_VERSION, STORE_REPO)
+    };
 }
 
 /**
@@ -73,29 +108,30 @@ function probeLocalSend(opts) {
     opts = opts || {};
     var mod = opts.localsend || localsend;
     var sockPath = opts.socketPath || mod.DEFAULT_SOCK;
+    var lang = opts.lang || 'en';
 
     if (!opts.connectFn) {
         try {
             if (!fs.existsSync(sockPath)) {
+                var n0 = formatProbeNotice({ status: 'not_installed' }, lang);
                 return Promise.resolve({
                     status: 'not_installed',
                     available: false,
                     installedVersion: '',
                     requiredVersion: MIN_REQUIRED_VERSION,
-                    title: 'LocalSend Service Not Installed',
-                    message: 'LocalSend is not installed on this car. Install MGU LocalSend Service (v' +
-                        MIN_REQUIRED_VERSION + ' or newer) from ' + STORE_REPO + ' in MGU Store to send photos wirelessly.'
+                    title: n0.title,
+                    message: n0.message
                 });
             }
         } catch (e) {
+            var n1 = formatProbeNotice({ status: 'not_installed' }, lang);
             return Promise.resolve({
                 status: 'not_installed',
                 available: false,
                 installedVersion: '',
                 requiredVersion: MIN_REQUIRED_VERSION,
-                title: 'LocalSend Service Not Installed',
-                message: 'LocalSend is not installed on this car. Install MGU LocalSend Service (v' +
-                    MIN_REQUIRED_VERSION + ' or newer) from ' + STORE_REPO + ' in MGU Store to send photos wirelessly.'
+                title: n1.title,
+                message: n1.message
             });
         }
     }
@@ -103,14 +139,15 @@ function probeLocalSend(opts) {
     return mod.oneShot('ping', {}, Object.assign({}, opts, { timeoutMs: opts.timeoutMs || 1800 }))
         .then(function (resp) {
             if (!resp || !resp.ok) {
+                var nr = formatProbeNotice({ status: 'not_installed', reason: 'not_responding' }, lang);
                 return {
                     status: 'not_installed',
+                    reason: 'not_responding',
                     available: false,
                     installedVersion: '',
                     requiredVersion: MIN_REQUIRED_VERSION,
-                    title: 'LocalSend Service Not Available',
-                    message: 'LocalSend service is not responding. Install or repair MGU LocalSend Service (v' +
-                        MIN_REQUIRED_VERSION + ' or newer) from ' + STORE_REPO + ' in MGU Store.'
+                    title: nr.title,
+                    message: nr.message
                 };
             }
 
@@ -123,16 +160,14 @@ function probeLocalSend(opts) {
             var meetsVersion = hasPerAppReceive || (reportedVer && compareSemver(reportedVer, MIN_REQUIRED_VERSION) >= 0);
 
             if (!meetsVersion) {
-                var shownVer = reportedVer ? ('v' + reportedVer) : 'an older version';
+                var nu = formatProbeNotice({ status: 'upgrade_required', installedVersion: reportedVer }, lang);
                 return {
                     status: 'upgrade_required',
                     available: false,
                     installedVersion: reportedVer,
                     requiredVersion: MIN_REQUIRED_VERSION,
-                    title: 'LocalSend Update Required',
-                    message: 'Your installed LocalSend service (' + shownVer +
-                        ') needs an update to receive photos in Picture Frame. Update MGU LocalSend Service to v' +
-                        MIN_REQUIRED_VERSION + ' or newer from ' + STORE_REPO + ' in MGU Store.'
+                    title: nu.title,
+                    message: nu.message
                 };
             }
 
@@ -145,14 +180,15 @@ function probeLocalSend(opts) {
             };
         })
         .catch(function () {
+            var nc = formatProbeNotice({ status: 'not_installed', reason: 'unreachable' }, lang);
             return {
                 status: 'not_installed',
+                reason: 'unreachable',
                 available: false,
                 installedVersion: '',
                 requiredVersion: MIN_REQUIRED_VERSION,
-                title: 'LocalSend Service Not Available',
-                message: 'LocalSend service is not available on this car. Install MGU LocalSend Service (v' +
-                    MIN_REQUIRED_VERSION + ' or newer) from ' + STORE_REPO + ' in MGU Store to receive photos wirelessly.'
+                title: nc.title,
+                message: nc.message
             };
         });
 }
@@ -314,6 +350,7 @@ module.exports = {
     parseSemver: parseSemver,
     compareSemver: compareSemver,
     friendlyReceiveError: friendlyReceiveError,
+    formatProbeNotice: formatProbeNotice,
     probeLocalSend: probeLocalSend,
     LocalSendPhotoReceiver: LocalSendPhotoReceiver
 };
