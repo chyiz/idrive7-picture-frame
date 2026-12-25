@@ -2,7 +2,7 @@
   "id": "picture_frame",
   "title": "Picture Frame",
   "description": "Full-screen digital picture frame for BMW iDrive 7 with USB and optional LocalSend import, custom crop and positioning, multi-touch and controller framing, and customizable slideshow order.",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "startType": "manually",
   "license": "GPL-3.0-only",
   "vendor": "chyiz",
